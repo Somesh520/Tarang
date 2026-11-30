@@ -1,4 +1,4 @@
-import { TtlCache } from "./cache";
+import { TtlCache } from "./cache.ts";
 
 export type Track = {
   id: string;

@@ -5,7 +5,11 @@
 export class TtlCache<T> {
   private store = new Map<string, { value: T; expires: number }>();
 
-  constructor(private maxEntries = 500) {}
+  private maxEntries: number;
+
+  constructor(maxEntries = 500) {
+    this.maxEntries = maxEntries;
+  }
 
   get(key: string): T | undefined {
     const hit = this.store.get(key);

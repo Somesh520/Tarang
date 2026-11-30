@@ -11,7 +11,7 @@
  * to yt-dlp.
  */
 
-import type { Quality } from "./resolver";
+import type { Quality } from "./resolver.ts";
 
 /** DIRECT_ONLY forces the direct InnerTube path on and disables the yt-dlp fallback. */
 const DIRECT_ONLY = process.env.DIRECT_ONLY === "1";

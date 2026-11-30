@@ -6,8 +6,8 @@
  * searches, picking the candidate whose duration and title match best.
  */
 
-import { TtlCache } from "./cache";
-import type { Track } from "./youtube";
+import { TtlCache } from "./cache.ts";
+import type { Track } from "./youtube.ts";
 
 export type LyricLine = { t: number; text: string };
 

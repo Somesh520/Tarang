@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "bun --hot server/index.ts",
-    "start": "bun server/index.ts"
+    "start": "bun server/index.ts",
+    "dev:node": "node --watch server/node.ts",
+    "start:node": "node server/node.ts"
   }
 }

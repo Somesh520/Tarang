@@ -79,105 +79,12 @@ const state = {
   viewParams: {},
 };
 
-const audioListeners = new Map();
-let youtubePlayer = null;
-let youtubePlayerReady = false;
-let youtubePlayerReadyPromise = null;
-
-const audioEvents = new EventTarget();
-
-const audio = {
-  yt: null,
-  _volume: store.volume,
-  _muted: store.muted,
-  _playing: false,
-  addEventListener(type, callback) {
-    audioEvents.addEventListener(type, callback);
-  },
-  dispatch(type) {
-    audioEvents.dispatchEvent(new Event(type));
-  },
-  attach(player) {
-    this.yt = player;
-    this.volume = this._volume;
-    this.muted = this._muted;
-  },
-  get currentTime() {
-    const value = Number(this.yt?.getCurrentTime?.());
-    return Number.isFinite(value) ? value : 0;
-  },
-  set currentTime(value) {
-    if (!Number.isFinite(value) || !this.yt) return;
-    this.yt.seekTo(Math.max(0, value), true);
-    queueMicrotask(() => this.dispatch("seeked"));
-  },
-  get duration() {
-    const value = Number(this.yt?.getDuration?.());
-    return Number.isFinite(value) && value > 0 ? value : NaN;
-  },
-  get paused() {
-    return !this._playing;
-  },
-  get volume() {
-    return this._volume;
-  },
-  set volume(value) {
-    this._volume = Math.min(1, Math.max(0, Number(value) || 0));
-    if (this.yt && !this._muted) this.yt.setVolume(Math.round(this._volume * 100));
-  },
-  get muted() {
-    return this._muted;
-  },
-  set muted(value) {
-    this._muted = Boolean(value);
-    if (this.yt) this._muted ? this.yt.mute() : this.yt.unMute();
-  },
-  play() {
-    if (!this.yt) return Promise.reject(new Error("YouTube player is not ready."));
-    this.yt.playVideo();
-    return Promise.resolve();
-  },
-  pause() {
-    this.yt?.pauseVideo();
-  },
-};
-
+const audio = $("#audio");
 const view = $("#view");
 const main = $("#main");
 
 audio.volume = store.muted ? 0 : store.volume;
 $("#vol").value = String(Math.round((store.muted ? 0 : store.volume) * 100));
-
-function loadYouTubeIframeApi() {
-  if (window.YT?.Player) return Promise.resolve(window.YT);
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const timeout = setTimeout(() => {
-      settled = true;
-      reject(new Error("YouTube player API did not load."));
-    }, 15_000);
-
-    window.onYouTubeIframeAPIReady = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      resolve(window.YT);
-    };
-
-    const script = document.createElement("script");
-    script.src = "https://www.youtube.com/iframe_api";
-    script.async = true;
-    script.onerror = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      reject(new Error("Couldn't load YouTube's player API."));
-    };
-    document.head.append(script);
-  });
-}
-
-const youtubeApiReady = loadYouTubeIframeApi();
 
 /* ------------------------------ helpers ------------------------------ */
 
@@ -962,117 +869,6 @@ function finalizeSession() {
   session = null;
 }
 
-function handleYouTubePlayerState(event) {
-  switch (event.data) {
-    case 0:
-      audio._playing = false;
-      syncMediaPlaybackState(false);
-      audio.dispatch("ended");
-      break;
-    case 1:
-      audio._playing = true;
-      syncMediaPlaybackState(true);
-      state.loading = false;
-      $("#playBtn").classList.remove("loading");
-      $("#youtubeError").hidden = true;
-      if (state.current && session?.track.id !== state.current.id) {
-        taste.record("play", state.current);
-        session = { track: state.current, startedAt: Date.now() };
-        rememberRecent(state.current);
-        renderNow();
-      }
-      audio.dispatch("loadedmetadata");
-      audio.dispatch("play");
-      audio.dispatch("playing");
-      break;
-    case 2:
-      audio._playing = false;
-      syncMediaPlaybackState(false);
-      audio.dispatch("pause");
-      break;
-    case 3:
-      state.loading = true;
-      $("#playBtn").classList.add("loading");
-      break;
-    case 5:
-      audio.dispatch("loadedmetadata");
-      break;
-    default:
-      break;
-  }
-}
-
-function handleYouTubePlayerError(event) {
-  const messages = {
-    2: "YouTube rejected this video ID.",
-    5: "This video can't play in the embedded player.",
-    100: "This video is unavailable or private.",
-    101: "The video owner doesn't allow playback here.",
-    150: "The video owner doesn't allow playback here.",
-    153: "YouTube couldn't verify the embed request.",
-  };
-  audio._playing = false;
-  syncMediaPlaybackState(false);
-  state.loading = false;
-  $("#playBtn").classList.remove("loading");
-  $("#youtubeError").textContent = messages[event.data] || "YouTube couldn't play this video.";
-  $("#youtubeError").hidden = false;
-  audio.dispatch("error");
-}
-
-async function ensureYouTubePlayer() {
-  if (youtubePlayerReady) return;
-  if (!youtubePlayerReadyPromise) {
-    youtubePlayerReadyPromise = youtubeApiReady
-      .then(
-        (YT) =>
-          new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => {
-              youtubePlayer?.destroy();
-              youtubePlayer = null;
-              reject(new Error("YouTube player didn't become ready."));
-            }, 15_000);
-
-            youtubePlayer = new YT.Player("youtubePlayer", {
-              width: 200,
-              height: 200,
-              playerVars: {
-                controls: 1,
-                enablejsapi: 1,
-                origin: location.origin,
-                playsinline: 1,
-                rel: 0,
-              },
-              events: {
-                onReady(event) {
-                  clearTimeout(timeout);
-                  youtubePlayerReady = true;
-                  audio.attach(event.target);
-                  resolve();
-                },
-                onStateChange: handleYouTubePlayerState,
-                onError: handleYouTubePlayerError,
-              },
-            });
-          }),
-      )
-      .catch((error) => {
-        youtubePlayerReadyPromise = null;
-        throw error;
-      });
-  }
-  return youtubePlayerReadyPromise;
-}
-
-async function loadYouTubeTrack(track) {
-  await ensureYouTubePlayer();
-  if (state.current?.id !== track.id) return;
-  $("#youtubeTitle").textContent = track.title;
-  $("#youtubeArtist").textContent = track.artist;
-  $("#youtubeOpenLink").href = `https://www.youtube.com/watch?v=${encodeURIComponent(track.id)}`;
-  youtubePlayer.loadVideoById({ videoId: track.id });
-}
-
 async function startTrack(track, fromRecommendation = false) {
   if (!track) return;
   if (!fromRecommendation) {
@@ -1082,11 +878,9 @@ async function startTrack(track, fromRecommendation = false) {
   if (session) finalizeSession();
   state.current = track;
   state.loading = true;
-  audio._playing = false;
   syncMediaPlaybackState(false);
   prepareNextRecommendation(track);
-  $("#youtubeStage").hidden = false;
-  $("#youtubeError").hidden = true;
+  $("#youtubeStage").hidden = true;
   if (lyricsOpen()) loadLyrics();
 
   $("#playBtn").classList.add("loading");
@@ -1100,18 +894,18 @@ async function startTrack(track, fromRecommendation = false) {
     nextTrack(true, true);
   }, 40_000);
 
+  audio.src = `/api/stream?id=${encodeURIComponent(track.id)}`;
+  audio.load();
   try {
-    await loadYouTubeTrack(track);
+    await audio.play();
+    taste.record("play", state.current);
+    session = { track: state.current, startedAt: Date.now() };
+    rememberRecent(state.current);
+    renderNow();
   } catch (error) {
-    if (state.current?.id !== track.id) return;
-    clearTimeout(state.startWatchdog);
-    $("#youtubeError").textContent = error instanceof Error ? error.message : "Couldn't load YouTube's player.";
-    $("#youtubeError").hidden = false;
-    toast(error instanceof Error ? error.message : "Couldn't play this track.", "err");
-    $("#playBtn").classList.remove("loading");
-    state.loading = false;
-    audio._playing = false;
-    nextTrack(true, true);
+    if (error && error.name !== "AbortError" && error.name !== "NotAllowedError") {
+      toast("Couldn't start playback.", "err");
+    }
   }
 }
 
@@ -1258,7 +1052,12 @@ function updateProgress() {
     $("#stageDur").textContent = fmtTime(duration);
   }
 
-  $("#seekBuffer").style.width = "0";
+  if (audio.buffered.length && duration) {
+    const end = audio.buffered.end(audio.buffered.length - 1);
+    $("#seekBuffer").style.width = `${Math.min(100, (end / duration) * 100)}%`;
+  } else {
+    $("#seekBuffer").style.width = "0";
+  }
 }
 
 function updateMediaSession(track) {
@@ -2128,8 +1927,3 @@ if ("serviceWorker" in navigator) {
     });
   });
 }
-youtubeApiReady.catch((error) => console.error("[youtube] Player API unavailable:", error));
-
-setInterval(() => {
-  if (youtubePlayerReady && state.current) audio.dispatch("timeupdate");
-}, 500);

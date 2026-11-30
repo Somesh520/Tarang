@@ -1,7 +1,9 @@
-import { existsSync } from "node:fs";
-import { TtlCache } from "./cache";
-import { directEnabled, directOnly, directResolve } from "./innertube-player";
-import type { Track } from "./youtube";
+import { spawn } from "node:child_process";
+import { accessSync, constants, existsSync } from "node:fs";
+import { delimiter, join } from "node:path";
+import { TtlCache } from "./cache.ts";
+import { directEnabled, directOnly, directResolve } from "./innertube-player.ts";
+import type { Track } from "./youtube.ts";
 
 export type Quality = "hifi" | "data" | "aac";
 
@@ -21,6 +23,23 @@ const COOKIES = process.env.YT_COOKIES || "";
 /** Local convenience: read the browser's own profile instead of exporting a file. */
 const COOKIES_FROM_BROWSER = process.env.YT_COOKIES_FROM_BROWSER || "";
 
+function findOnPath(name: string): string | null {
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = join(dir, name + ext);
+      try {
+        accessSync(candidate, constants.X_OK);
+        return candidate;
+      } catch {
+        /* keep looking */
+      }
+    }
+  }
+  return null;
+}
+
 /** yt-dlp shells out to a JS runtime to solve YouTube's signature challenges. */
 let jsRuntimeArg: string | null = null;
 function jsRuntime(): string {
@@ -28,7 +47,7 @@ function jsRuntime(): string {
   jsRuntimeArg = process.env.YT_JS_RUNTIME || "";
   if (!jsRuntimeArg) {
     for (const name of ["deno", "bun", "node"]) {
-      const path = Bun.which(name);
+      const path = findOnPath(name);
       if (path) {
         jsRuntimeArg = `${name}:${path}`;
         break;
@@ -112,23 +131,42 @@ async function acquire(): Promise<() => void> {
 type RunResult = { stdout: string; stderr: string; code: number };
 
 async function runYtDlp(args: string[], timeoutMs = 30_000): Promise<RunResult> {
-  const proc = Bun.spawn([YTDLP, ...args], { stdout: "pipe", stderr: "pipe" });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    proc.kill();
-  }, timeoutMs);
+  return await new Promise<RunResult>((done) => {
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
 
-  try {
-    const [stdout, stderr] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-    ]);
-    const code = await proc.exited;
-    return { stdout, stderr: timedOut ? "resolver timed out" : stderr, code: timedOut ? 124 : code };
-  } finally {
-    clearTimeout(timer);
-  }
+    const proc = spawn(YTDLP, args, { stdio: ["ignore", "pipe", "pipe"] });
+    proc.stdout.setEncoding("utf8");
+    proc.stderr.setEncoding("utf8");
+    proc.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    proc.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      proc.kill("SIGKILL");
+    }, timeoutMs);
+
+    const finish = (code: number, extra = "") => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      done({
+        stdout,
+        stderr: timedOut ? "resolver timed out" : stderr + extra,
+        code: timedOut ? 124 : code,
+      });
+    };
+
+    // A missing binary reports ENOENT here, not as a non-zero exit.
+    proc.on("error", (err) => finish(127, `\n${err.message}`));
+    proc.on("close", (code) => finish(code ?? 1));
+  });
 }
 
 let available: boolean | null = null;
@@ -185,13 +223,14 @@ function classifyError(stderr: string): { code: string; message: string } {
 }
 
 export class ResolveError extends Error {
-  constructor(
-    public code: string,
-    message: string,
-    public detail?: string,
-  ) {
+  code: string;
+  detail?: string;
+
+  constructor(code: string, message: string, detail?: string) {
     super(message);
     this.name = "ResolveError";
+    this.code = code;
+    this.detail = detail;
   }
 }
 

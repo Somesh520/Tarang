@@ -1,4 +1,4 @@
-import { invalidate, resolve, type Quality } from "./resolver";
+import { invalidate, resolve, type Quality } from "./resolver.ts";
 
 const QUALITIES = new Set<Quality>(["hifi", "data", "aac"]);
 
