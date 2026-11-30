@@ -29,6 +29,7 @@ const LS_KEY = "tarang.v1";
 const defaults = () => ({
   liked: {},
   playlists: [],
+  downloads: {},
   recents: [],
   journal: [],
   lyricOffsets: {},
@@ -47,6 +48,7 @@ function loadStore() {
       ...raw,
       liked: raw.liked || {},
       playlists: raw.playlists || [],
+      downloads: raw.downloads || {},
       recents,
       journal: Array.isArray(raw.journal) ? raw.journal : recents,
       repeat: raw.repeat === "one" ? "one" : "off",
@@ -57,6 +59,84 @@ function loadStore() {
 }
 
 let store = loadStore();
+
+const AUDIO_CACHE = "tarang-audio-v1";
+
+function isDownloaded(id) {
+  return Boolean(store.downloads && store.downloads[id]);
+}
+
+function downloadedTracks() {
+  return Object.values(store.downloads || {}).filter(Boolean);
+}
+
+async function downloadTrack(track) {
+  if (!track || !track.id) return;
+  if (isDownloaded(track.id)) {
+    toast(`Already downloaded “${track.title}”`);
+    return;
+  }
+  toast(`Downloading “${track.title}”…`, "ok");
+  const cacheKey = `/offline-audio/${encodeURIComponent(track.id)}`;
+  const streamUrl = `/api/stream?id=${encodeURIComponent(track.id)}`;
+
+  try {
+    const response = await fetch(streamUrl);
+    if (!response.ok) throw new Error(`Stream download failed (${response.status})`);
+    const blob = await response.blob();
+    if (!blob.size) throw new Error("Empty audio received");
+
+    if ("caches" in window) {
+      const cache = await caches.open(AUDIO_CACHE);
+      const headers = new Headers(response.headers);
+      if (!headers.get("content-type")) headers.set("content-type", "audio/webm");
+      headers.set("content-length", String(blob.size));
+      headers.set("accept-ranges", "bytes");
+      headers.set("x-tarang-offline", "true");
+
+      await cache.put(cacheKey, new Response(blob, {
+        status: 200,
+        statusText: "OK",
+        headers,
+      }));
+    }
+
+    store.downloads[track.id] = {
+      ...track,
+      downloadedAt: Date.now(),
+      sizeBytes: blob.size,
+    };
+    saveStore();
+    renderNow();
+    if (state.view === "downloads") renderDownloads();
+    else if (state.view === "library") renderLibrary();
+    else if (state.view === "playlist") renderPlaylist(state.viewParams.id);
+    toast(`Downloaded “${track.title}” for offline play`, "ok");
+  } catch (error) {
+    console.error("[offline] Download error:", error);
+    toast(`Couldn't download: ${error.message || "Network error"}`, "err");
+  }
+}
+
+async function removeDownload(track) {
+  if (!track || !track.id) return;
+  const cacheKey = `/offline-audio/${encodeURIComponent(track.id)}`;
+  try {
+    if ("caches" in window) {
+      const cache = await caches.open(AUDIO_CACHE);
+      await cache.delete(cacheKey);
+    }
+    delete store.downloads[track.id];
+    saveStore();
+    renderNow();
+    if (state.view === "downloads") renderDownloads();
+    else if (state.view === "library") renderLibrary();
+    else if (state.view === "playlist") renderPlaylist(state.viewParams.id);
+    toast(`Removed “${track.title}” from downloads`);
+  } catch (error) {
+    console.error("[offline] Remove error:", error);
+  }
+}
 
 function saveStore() {
   try {
@@ -222,6 +302,7 @@ function setView(name, params = {}) {
   else if (name === "library") renderLibrary();
   else if (name === "playlist") renderPlaylist(params.id);
   else if (name === "liked") renderLiked();
+  else if (name === "downloads") renderDownloads();
 }
 
 navButtons.forEach((btn) => btn.addEventListener("click", () => setView(btn.dataset.view)));
@@ -262,7 +343,7 @@ function rowsHTML(tracks, listKey, options = {}) {
         </span>
         <img class="thumb" src="${esc(track.thumbnail)}" alt="" loading="lazy" decoding="async" />
         <div class="t-main">
-          <div class="t-title">${esc(track.title)}</div>
+          <div class="t-title">${esc(track.title)}${isDownloaded(track.id) ? ` <span class="t-offline" title="Downloaded">${icon("check")}</span>` : ""}</div>
           <div class="t-artist">${esc(track.artist)}${showPlayedAt && track.playedAt ? ` <span class="journal-time">· ${esc(new Date(track.playedAt).toLocaleString())}</span>` : ""}</div>
         </div>
         <div class="t-views">${showViews ? esc(track.views || "") : ""}</div>
@@ -580,6 +661,7 @@ function likedTracks() {
 
 function renderLibrary() {
   const liked = likedTracks();
+  const downloads = downloadedTracks();
   const playlists = store.playlists;
   const journal = store.journal.slice(0, 200);
 
@@ -587,13 +669,21 @@ function renderLibrary() {
     <div class="greeting">
       <span class="eyebrow">Your library</span>
       <h1>Kept <span class="serif">on this device.</span></h1>
-      <p>No account, no sync calls. Everything here lives in your browser's local storage.</p>
+      <p>No account, no sync calls. Everything here lives in your browser's local storage and offline cache.</p>
     </div>
 
     <section class="section">
       <div class="section-head">
+        <div><h2>Downloaded songs</h2><p>${downloads.length} ${downloads.length === 1 ? "track" : "tracks"} · Available offline</p></div>
+        ${downloads.length ? '<button class="more" data-play-all="downloads">Play downloaded</button>' : ""}
+      </div>
+      ${downloads.length ? rowsHTML(registerAndReturn("downloads", downloads), "downloads", { showViews: false }) : emptyState("No downloaded songs yet", "Tap the download icon in the player or any track menu to listen offline.")}
+    </section>
+
+    <section class="section">
+      <div class="section-head">
         <div><h2>Liked songs</h2><p>${liked.length} ${liked.length === 1 ? "track" : "tracks"}</p></div>
-        ${liked.length ? '<button class="more" data-play-all="liked">Start radio</button>' : ""}
+        ${liked.length ? '<button class="more" data-play-all="liked">Play liked</button>' : ""}
       </div>
       ${liked.length ? rowsHTML(registerAndReturn("liked", liked), "liked") : emptyState("No liked songs yet", "Tap the heart in the player bar while something is playing.")}
     </section>
@@ -707,10 +797,39 @@ function renderPlaylist(id) {
       </div>
     </div>
     <div class="section-head" style="margin-top:26px">
-      <button class="more" data-play-all="${esc(key)}">Start radio</button>
-      <button class="more" data-delete-playlist="${esc(playlist.id)}">Delete playlist</button>
+      <div class="pl-actions">
+        <button class="more" data-play-all="${esc(key)}">Play all</button>
+        <button class="more" data-delete-playlist="${esc(playlist.id)}">Delete playlist</button>
+      </div>
     </div>
     ${playlist.tracks.length ? rowsHTML(playlist.tracks, key, { showViews: false }) : emptyState("Empty playlist", "Use a track's menu and choose “Add to playlist”.")}
+  `;
+  markPlaying();
+}
+
+function renderDownloads() {
+  navButtons.forEach((btn) => btn.classList.toggle("active", btn.dataset.view === "downloads"));
+  const tracks = downloadedTracks().sort((a, b) => (b.downloadedAt || 0) - (a.downloadedAt || 0));
+  const key = "downloads";
+  registerList(key, tracks);
+
+  const totalBytes = tracks.reduce((sum, t) => sum + (t.sizeBytes || 0), 0);
+  const sizeMB = totalBytes ? ` · ${(totalBytes / (1024 * 1024)).toFixed(1)} MB` : "";
+
+  view.innerHTML = `
+    <div class="greeting">
+      <span class="eyebrow">Offline Storage</span>
+      <h1>Downloaded <span class="serif">music.</span></h1>
+      <p>${tracks.length} ${tracks.length === 1 ? "song" : "songs"}${sizeMB} · saved in your browser cache for offline playback</p>
+    </div>
+    ${tracks.length ? `
+      <div class="section-head" style="margin-top:24px">
+        <div class="pl-actions">
+          <button class="more" data-play-all="downloads">Play downloaded</button>
+        </div>
+      </div>
+      ${rowsHTML(tracks, key, { showViews: false })}
+    ` : emptyState("No downloaded songs yet", "Tap the download icon in the player or track menu to save songs for offline listening.")}
   `;
   markPlaying();
 }
@@ -736,7 +855,7 @@ function renderSidebarPlaylists() {
 /* ------------------------------ playback ------------------------------ */
 
 function findTrack(id) {
-  return state.registry.get(id) || (state.current?.id === id ? state.current : null) || store.liked[id] || null;
+  return state.registry.get(id) || (state.current?.id === id ? state.current : null) || store.liked[id] || (store.downloads && store.downloads[id]) || null;
 }
 
 function playFromList(list, index) {
@@ -1012,6 +1131,15 @@ function renderNow() {
   $("#likeBtn").classList.toggle("liked", liked);
   $("#likeBtn").innerHTML = liked ? icon("heartFill") : icon("heart");
 
+  const dlBtn = $("#downloadBtn");
+  if (dlBtn) {
+    const downloaded = isDownloaded(track.id);
+    dlBtn.classList.toggle("active", downloaded);
+    dlBtn.innerHTML = downloaded ? icon("check") : icon("download");
+    dlBtn.title = downloaded ? "Downloaded for offline" : "Download for offline";
+    dlBtn.setAttribute("aria-label", dlBtn.title);
+  }
+
   updateMediaSession(track);
 }
 
@@ -1130,6 +1258,11 @@ $("#playBtn").addEventListener("click", togglePlay);
 $("#nextBtn").addEventListener("click", () => nextTrack(false));
 $("#prevBtn").addEventListener("click", prevTrack);
 $("#likeBtn").addEventListener("click", () => toggleLike());
+$("#downloadBtn")?.addEventListener("click", () => {
+  if (!state.current) return;
+  if (isDownloaded(state.current.id)) removeDownload(state.current);
+  else downloadTrack(state.current);
+});
 $("#journalBtn").addEventListener("click", () => {
   setView("library");
   requestAnimationFrame(() => $("#journalSection")?.scrollIntoView({ behavior: "smooth", block: "start" }));
@@ -1571,18 +1704,29 @@ document.addEventListener("keydown", (event) => {
 window.addEventListener("resize", closePopover);
 main.addEventListener("scroll", closePopover, { passive: true });
 
-function openTrackMenu(track, rect) {
+function openTrackMenu(track, rect, context = {}) {
   if (!track) return;
   const liked = Boolean(store.liked[track.id]);
+  const downloaded = isDownloaded(track.id);
   const playlists = store.playlists
     .map((pl) => `<button class="pop-item" data-add-to="${pl.id}" data-track="${esc(track.id)}">${icon("plus")}${esc(pl.name)}</button>`)
     .join("");
 
+  const downloadItem = downloaded
+    ? `<button class="pop-item" data-menu-action="remove-download" data-track="${esc(track.id)}">${icon("trash")}Remove from downloads</button>`
+    : `<button class="pop-item" data-menu-action="download" data-track="${esc(track.id)}">${icon("download")}Download for offline play</button>`;
+
+  const playlistRemoveItem = context.playlistId
+    ? `<button class="pop-item" data-menu-action="remove-from-playlist" data-playlist-id="${esc(context.playlistId)}" data-track="${esc(track.id)}">${icon("trash")}Remove from this playlist</button><div class="pop-sep"></div>`
+    : "";
+
   openPopover(
     rect,
     `<button class="pop-item" data-menu-action="like" data-track="${esc(track.id)}">${liked ? icon("heartFill") : icon("heart")}${liked ? "Remove from liked" : "Add to liked songs"}</button>
+     ${downloadItem}
      <button class="pop-item" data-menu-action="radio" data-track="${esc(track.id)}">${icon("radio")}Start recommendations from here</button>
      <div class="pop-sep"></div>
+     ${playlistRemoveItem}
      <div class="pop-label">Add to playlist</div>
      ${playlists || '<div class="pop-item" style="color:#7d828a">No playlists yet</div>'}
      <button class="pop-item" data-menu-action="new-playlist" data-track="${esc(track.id)}">${icon("plus")}New playlist…</button>
@@ -1617,7 +1761,24 @@ popover.addEventListener("click", (event) => {
   const action = btn.dataset.menuAction;
   const track = findTrack(btn.dataset.track);
   if (action === "like") toggleLike(track);
-  else if (action === "radio") startRadio(track);
+  else if (action === "download") {
+    closePopover();
+    downloadTrack(track);
+  } else if (action === "remove-download") {
+    closePopover();
+    removeDownload(track);
+  } else if (action === "remove-from-playlist") {
+    const plId = btn.dataset.playlistId;
+    const playlist = store.playlists.find((pl) => pl.id === plId);
+    if (playlist && track) {
+      playlist.tracks = playlist.tracks.filter((t) => t.id !== track.id);
+      saveStore();
+      renderSidebarPlaylists();
+      if (state.view === "playlist" && state.viewParams.id === plId) renderPlaylist(plId);
+      toast(`Removed from ${playlist.name}`);
+    }
+    closePopover();
+  } else if (action === "radio") startRadio(track);
   else if (action === "dislike") {
     taste.dislike(track);
     closePopover();
@@ -1687,7 +1848,12 @@ view.addEventListener("click", (event) => {
   if (menuBtn) {
     event.stopPropagation();
     const row = menuBtn.closest("[data-track-id]");
-    if (row) openTrackMenu(findTrack(row.dataset.trackId), menuBtn.getBoundingClientRect());
+    if (row) {
+      const listEl = row.closest("[data-list]");
+      const listKey = listEl ? listEl.dataset.list : "";
+      const playlistId = listKey.startsWith("playlist-") ? listKey.replace("playlist-", "") : null;
+      openTrackMenu(findTrack(row.dataset.trackId), menuBtn.getBoundingClientRect(), { playlistId });
+    }
     return;
   }
 

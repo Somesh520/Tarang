@@ -1,4 +1,5 @@
-const CACHE_NAME = "tarang-shell-v2";
+const CACHE_NAME = "tarang-shell-v3";
+const AUDIO_CACHE = "tarang-audio-v1";
 const APP_SHELL = [
   "/",
   "/styles.css",
@@ -38,7 +39,47 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
-  if (request.method !== "GET" || url.origin !== self.location.origin || url.pathname.startsWith("/api/")) return;
+  if (request.method !== "GET" || url.origin !== self.location.origin) return;
+
+  // Audio streams: check cache first for offline playback
+  if (url.pathname === "/api/stream") {
+    const videoId = url.searchParams.get("id");
+    if (!videoId) return;
+    const cacheKey = `/offline-audio/${encodeURIComponent(videoId)}`;
+    event.respondWith((async () => {
+      const audioCache = await caches.open(AUDIO_CACHE);
+      const cached = await audioCache.match(cacheKey);
+      if (cached) {
+        // Handle Range requests for cached media if needed
+        const range = request.headers.get("range");
+        if (range) {
+          const blob = await cached.blob();
+          const match = range.match(/bytes=(\d+)-(\d*)/);
+          if (match) {
+            const start = parseInt(match[1], 10);
+            const end = match[2] ? parseInt(match[2], 10) : blob.size - 1;
+            const chunk = blob.slice(start, end + 1);
+            return new Response(chunk, {
+              status: 206,
+              statusText: "Partial Content",
+              headers: {
+                "Content-Type": cached.headers.get("content-type") || "audio/webm",
+                "Content-Range": `bytes ${start}-${end}/${blob.size}`,
+                "Content-Length": String(chunk.size),
+                "Accept-Ranges": "bytes",
+                "X-Tarang-Offline": "true",
+              },
+            });
+          }
+        }
+        return cached;
+      }
+      return fetch(request);
+    })());
+    return;
+  }
+
+  if (url.pathname.startsWith("/api/")) return;
 
   if (request.mode === "navigate") {
     event.respondWith((async () => {

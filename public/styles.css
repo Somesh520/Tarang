@@ -577,6 +577,16 @@ button.tag:hover{border-color:rgba(217,255,75,.45);color:var(--accent)}
   gap:6vw;align-items:center;width:100%;max-width:1480px;margin:0 auto;padding:7vh 6vw;height:100%;
 }
 .stage-left{display:flex;flex-direction:column;gap:14px;min-width:0}
+.offline-badge{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:6px;background:rgba(217,255,75,.12);color:var(--accent);font-size:11px;font-weight:600}
+.offline-badge svg{width:12px;height:12px}
+.offline-btn{display:inline-flex;align-items:center;gap:6px;padding:6px 14px;border-radius:8px;background:rgba(255,255,255,.07);color:var(--text);font-size:12.5px;font-weight:550;transition:background .15s}
+.offline-btn:hover{background:rgba(255,255,255,.12)}
+.offline-btn.downloaded{color:var(--accent);background:rgba(217,255,75,.15)}
+.offline-btn svg{width:14px;height:14px}
+.pl-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.trow .t-offline{display:inline-flex;align-items:center;color:var(--accent);margin-left:6px}
+.trow .t-offline svg{width:12px;height:12px}
+
 .stage-artwork{position:relative;isolation:isolate;width:100%;aspect-ratio:1;border-radius:16px}
 .stage-artwork::before,.stage-artwork::after{
   content:"";position:absolute;pointer-events:none;border-radius:inherit;opacity:0;transition:opacity .25s ease
