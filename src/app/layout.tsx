@@ -16,10 +16,15 @@ const instrumentSerif = Instrument_Serif({
 });
 
 export const metadata: Metadata = {
-  title: "Tarang — highest quality music, instantly",
+  title: "Tarang — Feel the pulse of Tarang Music, instantly",
   description: "Fast, lightweight, ad-free web music player with offline caching, synced lyrics, and real-time Jam sync.",
   manifest: "/manifest.webmanifest",
   icons: {
+    icon: [
+      { url: "/icons/favicon.png", type: "image/png", sizes: "192x192" },
+      { url: "/favicon.ico", sizes: "any" },
+    ],
+    shortcut: "/favicon.ico",
     apple: "/icons/apple-touch-icon.png",
   },
   appleWebApp: {

@@ -56,6 +56,7 @@ function shouldHandleDirectly(urlPath: string): boolean {
     urlPath.startsWith("/api/") ||
     urlPath === "/sw.js" ||
     urlPath === "/manifest.webmanifest" ||
+    urlPath === "/favicon.ico" ||
     urlPath.startsWith("/icons/") ||
     urlPath === "/launch"
   );
