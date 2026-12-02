@@ -1,13 +1,4 @@
-/**
- * On-device taste model.
- *
- * Same shape as the recommendation systems in YouTube/Spotify, minus the
- * server: we log listening events, build a decayed profile of artists and
- * title terms, then re-rank candidate tracks (YouTube's watch-next graph,
- * artist catalogues) against that profile.
- *
- * Nothing here leaves the browser.
- */
+import type { Track } from "./types";
 
 const KEY = "tarang.taste.v2";
 const HALF_LIFE_DAYS = 21;
@@ -22,7 +13,27 @@ const WEIGHTS = {
   playlist: 3,
   radio: 1.2,
   replay: 2.4,
-};
+} as const;
+
+export type TasteEventType = keyof typeof WEIGHTS;
+
+interface TasteEvent {
+  id: string;
+  title: string;
+  artist: string;
+  thumbnail: string;
+  duration: number;
+  type: TasteEventType;
+  ts: number;
+  ratio?: number;
+}
+
+interface TasteDb {
+  events: TasteEvent[];
+  searches: { q: string; ts: number }[];
+  dislikes: Record<string, number>;
+  version: number;
+}
 
 const STOP = new Set(
   `official video audio song full lyrics lyric hd 4k 8k 16k music feat ft remix version live cover new latest status whatsapp mashup jukebox from with and the for you your
@@ -44,11 +55,12 @@ const SCRIPTS = [
   { name: "Arabic", re: /[\u0600-\u06FF]/ },
 ];
 
-function emptyState() {
+function emptyState(): TasteDb {
   return { events: [], searches: [], dislikes: {}, version: 2 };
 }
 
-function load() {
+function load(): TasteDb {
+  if (typeof window === "undefined") return emptyState();
   try {
     const raw = JSON.parse(localStorage.getItem(KEY) || "null");
     if (!raw || !Array.isArray(raw.events)) return emptyState();
@@ -58,9 +70,18 @@ function load() {
   }
 }
 
-let db = load();
+let db: TasteDb = emptyState();
+let hydrated = false;
+
+function ensureLoaded() {
+  if (!hydrated && typeof window !== "undefined") {
+    db = load();
+    hydrated = true;
+  }
+}
 
 function persist() {
+  if (typeof window === "undefined") return;
   try {
     localStorage.setItem(KEY, JSON.stringify(db));
   } catch {
@@ -68,17 +89,17 @@ function persist() {
   }
 }
 
-function decay(ts) {
+function decay(ts: number) {
   const days = Math.max(0, (Date.now() - ts) / 86_400_000);
   return Math.pow(0.5, days / HALF_LIFE_DAYS);
 }
 
-function detectScript(text) {
+function detectScript(text: string) {
   for (const script of SCRIPTS) if (script.re.test(text)) return script.name;
   return "Latin";
 }
 
-function tokenize(text) {
+function tokenize(text: string) {
   return String(text || "")
     .toLowerCase()
     .replace(/[\u2018\u2019'"`]/g, "")
@@ -86,12 +107,12 @@ function tokenize(text) {
     .filter((token) => token.length > 2 && !STOP.has(token) && !/^\d+$/.test(token));
 }
 
-function add(map, key, value) {
+function add(map: Map<string, number>, key: string, value: number) {
   if (!key) return;
   map.set(key, (map.get(key) || 0) + value);
 }
 
-function snapshotTrack(track) {
+function snapshotTrack(track: Track | null | undefined) {
   if (!track || !track.id) return null;
   return {
     id: track.id,
@@ -102,9 +123,9 @@ function snapshotTrack(track) {
   };
 }
 
-const api = {
-  /** Log a listening signal. */
-  record(type, track, extra = {}) {
+export const taste = {
+  record(type: TasteEventType, track: Track | null | undefined, extra: { ratio?: number } = {}) {
+    ensureLoaded();
     const snap = snapshotTrack(track);
     if (!snap || !(type in WEIGHTS)) return;
 
@@ -114,13 +135,12 @@ const api = {
     if (type === "unlike") delete db.dislikes[snap.id];
 
     db.events.push({ ...snap, type, ts: Date.now(), ...extra });
-
-    // Keep the log bounded but recent-weighted.
     if (db.events.length > 800) db.events = db.events.slice(-800);
     persist();
   },
 
-  recordSearch(query) {
+  recordSearch(query: string) {
+    ensureLoaded();
     const q = String(query || "").trim();
     if (q.length < 2) return;
     db.searches.push({ q, ts: Date.now() });
@@ -128,40 +148,43 @@ const api = {
     persist();
   },
 
-  recordReplay(track) {
+  recordReplay(track: Track) {
     this.record("replay", track);
   },
 
-  dislike(track) {
+  dislike(track: Track) {
     this.record("dislike", track);
   },
 
-  isDisliked(id) {
+  isDisliked(id: string) {
+    ensureLoaded();
     return Boolean(db.dislikes[id]);
   },
 
-  /** Aggregate, time-decayed profile. */
   profile() {
-    const artists = new Map();
-    const terms = new Map();
-    const scripts = new Map();
-    const recent = new Map();
+    ensureLoaded();
+    const artists = new Map<string, number>();
+    const terms = new Map<string, number>();
+    const scripts = new Map<string, number>();
+    const recent = new Map<string, number>();
     let plays = 0;
     let completions = 0;
     let skips = 0;
     let likes = 0;
-    let lastPlayed = null;
+    let lastPlayed: TasteEvent | null = null;
 
     for (const event of db.events) {
       const age = decay(event.ts);
       const weight = (WEIGHTS[event.type] || 0) * age;
       if (!weight) continue;
 
-      if (event.type === "play") plays += 1;
+      if (event.type === "play") {
+        plays += 1;
+        lastPlayed = event;
+      }
       if (event.type === "complete") completions += 1;
       if (event.type === "skip") skips += 1;
       if (event.type === "like") likes += 1;
-      if (event.type === "play") lastPlayed = event;
 
       add(artists, event.artist, weight);
       recent.set(event.id, Math.max(recent.get(event.id) || 0, event.ts));
@@ -169,9 +192,6 @@ const api = {
       for (const token of tokenize(event.title)) add(terms, token, weight * 0.8);
       add(scripts, detectScript(event.title), weight * 0.6);
     }
-
-    // Repeat plays of the same track shouldn't dominate the artist score.
-    for (const [name, score] of artists) artists.set(name, score);
 
     const sortedArtists = [...artists.entries()].sort((a, b) => b[1] - a[1]);
     const sortedTerms = [...terms.entries()].sort((a, b) => b[1] - a[1]);
@@ -212,15 +232,11 @@ const api = {
   },
 
   hasHistory() {
+    ensureLoaded();
     return db.events.some((event) => event.type === "play" || event.type === "like");
   },
 
-  /**
-   * Rank candidate tracks against the profile.
-   * score = artist affinity + title-term affinity + language + seed similarity
-   *         + discovery bonus - dislike/recent-play penalties.
-   */
-  rank(candidates, options = {}) {
+  rank(candidates: Track[], options: { excludeIds?: string[]; seed?: Track | null; limit?: number } = {}): Track[] {
     const { excludeIds = [], seed = null, limit = 40 } = options;
     const profile = this.profile();
     const excluded = new Set(excludeIds);
@@ -229,11 +245,11 @@ const api = {
     const maxTerm = Math.max(1e-9, profile.sortedTerms[0]?.[1] || 1);
     const maxScript = Math.max(1e-9, Math.max(0, ...[...profile.scripts.values()]));
 
-    const seedTokens = seed ? new Set(tokenize(seed.title)) : new Set();
+    const seedTokens = seed ? new Set(tokenize(seed.title)) : new Set<string>();
     const seedArtist = seed?.artist?.toLowerCase();
 
     const now = Date.now();
-    const scored = [];
+    const scored: { track: Track; score: number }[] = [];
 
     for (const track of candidates) {
       if (!track || !track.id || excluded.has(track.id)) continue;
@@ -243,15 +259,11 @@ const api = {
       const script = detectScript(track.title);
       const scriptScore = (profile.scripts.get(script) || 0) / maxScript;
 
-      let termHits = 0;
       let termScore = 0;
       const tokens = tokenize(track.title);
       for (const token of tokens) {
         const weight = profile.terms.get(token);
-        if (weight) {
-          termHits += 1;
-          termScore += weight / maxTerm;
-        }
+        if (weight) termScore += weight / maxTerm;
       }
       if (tokens.length) termScore /= Math.min(tokens.length, 6);
 
@@ -267,7 +279,6 @@ const api = {
       const discovery = seenBefore ? 0 : 0.18;
       const liked = Boolean(track.liked);
 
-      // Replaying the same track within two hours is worth avoiding in a feed.
       let penalty = 0;
       const lastSeen = profile.recent.get(track.id);
       if (lastSeen && now - lastSeen < 2 * 60 * 60 * 1000) penalty += 0.55;
@@ -281,14 +292,13 @@ const api = {
         (liked ? 0.12 : 0) -
         penalty;
 
-      scored.push({ track, score, artistScore, termHits, scriptScore });
+      scored.push({ track, score });
     }
 
     scored.sort((a, b) => b.score - a.score);
 
-    // Artist diversity: at most two tracks per artist in the top half.
-    const perArtist = new Map();
-    const result = [];
+    const perArtist = new Map<string, number>();
+    const result: Track[] = [];
     for (const row of scored) {
       const key = row.track.artist.toLowerCase();
       const count = perArtist.get(key) || 0;
@@ -300,12 +310,12 @@ const api = {
     return result;
   },
 
-  /** Seed artists used to widen the candidate pool. */
   seedsFor(limit = 3) {
     return this.topArtists(limit).map((entry) => entry.name);
   },
 
   stats() {
+    ensureLoaded();
     return {
       events: db.events.length,
       searches: db.searches.length,
@@ -318,6 +328,3 @@ const api = {
     persist();
   },
 };
-
-export const taste = api;
-export default taste;

@@ -10,6 +10,9 @@ jaswant-untold-30s/
 .agents/
 .claude/
 node_modules/
+.next/
+next-env.d.ts
+*.tsbuildinfo
 .DS_Store
 *.log
 

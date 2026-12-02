@@ -4,9 +4,21 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "bun --hot server/index.ts",
-    "start": "bun server/index.ts",
-    "dev:node": "node --watch server/node.ts",
-    "start:node": "node server/node.ts"
+    "dev": "TARANG_NEXT_DEV=1 node server/node.ts",
+    "build": "next build",
+    "start": "NODE_ENV=production node server/node.ts",
+    "dev:node": "TARANG_NEXT_DEV=1 node --watch server/node.ts",
+    "start:node": "NODE_ENV=production node server/node.ts"
+  },
+  "dependencies": {
+    "next": "^16.4.6",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^7.0.2"
   }
 }

@@ -561,10 +561,12 @@ export async function relatedTracks(videoId: string, limit = 20, seedQuery?: str
 }
 
 export const HOME_SHELVES: { key: string; title: string; query: string }[] = [
-  { key: "bollywood", title: "Bollywood right now", query: "bollywood hits" },
-  { key: "lofi", title: "Late-night lo-fi", query: "lofi study beats" },
-  { key: "punjabi", title: "Punjabi heat", query: "punjabi top songs" },
-  { key: "indie", title: "Indie India", query: "indian indie" },
-  { key: "90s", title: "90s, untouched", query: "90s bollywood classics" },
-  { key: "devotional", title: "Devotional", query: "hanuman chalisa" },
+  { key: "trending", title: "Trending Now · India", query: "Trending music India" },
+  { key: "latest-hindi", title: "Fresh Bollywood & Hindi Hits", query: "Latest Hindi songs 2024" },
+  { key: "punjabi", title: "Punjabi Hits & Wave", query: "Top Punjabi Hits" },
+  { key: "viral", title: "Viral & Charts", query: "Viral Hits India" },
+  { key: "indie", title: "Indie & Acoustic Discoveries", query: "indian indie songs" },
+  { key: "global", title: "Global Top Hits", query: "Global Top Songs" },
+  { key: "lofi", title: "Chill & Lo-Fi Beats", query: "lofi study chill beats" },
+  { key: "90s", title: "Evergreen 90s & 2000s Nostalgia", query: "90s 2000s bollywood classics" },
 ];

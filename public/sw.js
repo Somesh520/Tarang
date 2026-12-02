@@ -1,10 +1,7 @@
-const CACHE_NAME = "tarang-shell-v3";
+const CACHE_NAME = "tarang-shell-v15";
 const AUDIO_CACHE = "tarang-audio-v1";
 const APP_SHELL = [
   "/",
-  "/styles.css",
-  "/app.js",
-  "/taste.js",
   "/manifest.webmanifest",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
@@ -50,7 +47,6 @@ self.addEventListener("fetch", (event) => {
       const audioCache = await caches.open(AUDIO_CACHE);
       const cached = await audioCache.match(cacheKey);
       if (cached) {
-        // Handle Range requests for cached media if needed
         const range = request.headers.get("range");
         if (range) {
           const blob = await cached.blob();
@@ -91,24 +87,24 @@ self.addEventListener("fetch", (event) => {
       }
       try {
         await (await caches.open(CACHE_NAME)).put("/", response.clone());
-      } catch (error) {
-        console.error("[pwa] Could not cache app page:", error);
+      } catch {
+        /* ignore */
       }
       return response;
     })());
     return;
   }
 
-  if (!SHELL_PATHS.has(url.pathname)) return;
+  if (!SHELL_PATHS.has(url.pathname) && !url.pathname.startsWith("/_next/static/")) return;
   event.respondWith((async () => {
-    const cached = await caches.match(request);
+    const cached = await caches.match(request, { ignoreSearch: true });
     try {
       const response = await fetch(request);
       if (response.ok) {
         try {
-          await (await caches.open(CACHE_NAME)).put(request, response.clone());
-        } catch (error) {
-          console.error("[pwa] Could not cache app asset:", error);
+          await (await caches.open(CACHE_NAME)).put(url.pathname, response.clone());
+        } catch {
+          /* ignore */
         }
       }
       return response;

@@ -1,0 +1,1978 @@
+"use client";
+
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { api, apiPost, cacheAudioBlob, deleteCachedAudio, fetchTrackAudioBlob } from "@/lib/api";
+import {
+  AVOIDED_RECOMMENDATION_VARIANTS,
+  computeWordTimings,
+  createUuid,
+  defaultStore,
+  loadStore,
+  sameRecommendedSong,
+  saveStoreToLS,
+  upgradeThumbnail,
+} from "@/lib/store";
+import { taste } from "@/lib/taste";
+import type {
+  JamMemberInfo,
+  JamRoom,
+  LyricLine,
+  LyricWordTiming,
+  LyricsResponse,
+  Playlist,
+  StoreState,
+  ToastItem,
+  Track,
+  ViewName,
+} from "@/lib/types";
+
+export const HOME_QUICK = [
+  "Arijit Singh",
+  "Lo-fi",
+  "Punjabi",
+  "A. R. Rahman",
+  "Indie",
+  "90s Bollywood",
+  "Devotional",
+  "English pop",
+];
+
+interface PopoverState {
+  open: boolean;
+  track: Track | null;
+  rect: { right: number; bottom: number; top: number } | null;
+  playlistId: string | null;
+}
+
+type ModalState =
+  | { type: "none" }
+  | { type: "new-playlist"; track: Track | null }
+  | { type: "add-to-playlist"; track: Track }
+  | { type: "jam" }
+  | { type: "install-help" };
+
+interface JamClientState {
+  active: boolean;
+  code: string;
+  clientId: string;
+  name: string;
+  hostId: string;
+  version: number;
+  track: Track | null;
+  playing: boolean;
+  basePos: number;
+  receivedPerf: number;
+  members: JamMemberInfo[];
+  needsGesture: boolean;
+}
+
+interface TarangContextValue {
+  store: StoreState;
+  view: ViewName;
+  viewParams: { id?: string };
+  setView: (name: ViewName, params?: { id?: string }) => void;
+  searchQuery: string;
+  setSearchQuery: (q: string) => void;
+  runSearch: (q: string) => void;
+  searchResults: Track[];
+  searchLoading: boolean;
+  searchError: string | null;
+  sidebarOpen: boolean;
+  setSidebarOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  scrolled: boolean;
+  setScrolled: (v: boolean) => void;
+  mainRef: React.RefObject<HTMLElement | null>;
+  searchInputRef: React.RefObject<HTMLInputElement | null>;
+
+  // Presence & Install
+  presenceText: string;
+  presenceState: string;
+  installVisible: boolean;
+  handleInstallClick: () => void;
+
+  // Lists & Playback
+  current: Track | null;
+  loadingTrack: boolean;
+  isPlaying: boolean;
+  currentTime: number;
+  duration: number;
+  bufferedPct: number;
+  activeDownloads: Set<string>;
+  registerList: (key: string, tracks: Track[]) => Track[];
+  playFromList: (list: Track[], index: number, listKey?: string | null) => void;
+  startTrack: (track: Track, fromRecommendation?: boolean) => Promise<void>;
+  startRadio: (seed: Track) => Promise<void>;
+  togglePlay: () => void;
+  nextTrack: (auto?: boolean, skipRepeat?: boolean) => Promise<void>;
+  prevTrack: () => void;
+  seekToRatio: (ratio: number) => void;
+  commitSeek: () => void;
+  seekToTime: (seconds: number) => void;
+  setVolume: (vol: number) => void;
+  toggleMute: () => void;
+  toggleShuffle: () => void;
+  toggleRepeat: () => void;
+  toggleLike: (track?: Track | null) => void;
+  dislikeTrack: (track: Track) => void;
+  downloadTrack: (track: Track) => Promise<void>;
+  removeDownload: (track: Track) => Promise<void>;
+
+  // Playlists
+  createPlaylist: (name: string, initialTrack?: Track | null) => void;
+  addTrackToPlaylist: (playlistId: string, track: Track) => void;
+  removeTrackFromPlaylist: (playlistId: string, trackId: string) => void;
+  deletePlaylist: (playlistId: string) => void;
+  resetTaste: () => void;
+
+  // Lyrics
+  lyricsOpen: boolean;
+  openLyrics: (show: boolean) => void;
+  lyricsMeta: string;
+  lyricsData: LyricsResponse | null;
+  lyricsLines: LyricLine[];
+  lyricsTimings: LyricWordTiming[][];
+  activeLyricIndex: number;
+  activeWordIndex: number;
+  lyricOffset: number;
+  shiftLyricOffset: (delta: number, reset?: boolean) => void;
+
+  // Popover & Modals & Toasts
+  popover: PopoverState;
+  openTrackMenu: (track: Track, rect: DOMRect, playlistId?: string | null) => void;
+  closePopover: () => void;
+  modal: ModalState;
+  openNewPlaylistModal: (track?: Track | null) => void;
+  openAddToPlaylistModal: (track: Track) => void;
+  openJamModal: () => void;
+  closeModal: () => void;
+  toasts: ToastItem[];
+  toast: (message: string, kind?: ToastItem["kind"], persist?: boolean) => () => void;
+
+  // Jam
+  jamState: JamClientState;
+  createJam: (name?: string) => Promise<void>;
+  joinJam: (code: string, name?: string) => Promise<void>;
+  leaveJam: () => void;
+  syncJamAudioGesture: () => Promise<void>;
+  copyText: (text: string, label?: string) => Promise<void>;
+}
+
+const TarangContext = createContext<TarangContextValue | null>(null);
+
+export function useTarang() {
+  const ctx = useContext(TarangContext);
+  if (!ctx) throw new Error("useTarang must be used inside TarangProvider");
+  return ctx;
+}
+
+function getOrCreateStorageId(key: string): string {
+  if (typeof window === "undefined") return "ssr";
+  try {
+    let id = localStorage.getItem(key);
+    if (!id) {
+      id = createUuid();
+      localStorage.setItem(key, id);
+    }
+    return id;
+  } catch {
+    return createUuid();
+  }
+}
+
+export function TarangProvider({ children }: { children: React.ReactNode }) {
+  const [store, setStore] = useState<StoreState>(() => defaultStore());
+  const [hydrated, setHydrated] = useState(false);
+
+  const [view, setViewState] = useState<ViewName>("home");
+  const [viewParams, setViewParams] = useState<{ id?: string }>({});
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<Track[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
+
+  const [presenceText, setPresenceText] = useState("Connecting…");
+  const [presenceState, setPresenceState] = useState("connecting");
+  const [installVisible, setInstallVisible] = useState(true);
+
+  const [current, setCurrent] = useState<Track | null>(null);
+  const [loadingTrack, setLoadingTrack] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [bufferedPct, setBufferedPct] = useState(0);
+  const [activeDownloads, setActiveDownloads] = useState<Set<string>>(() => new Set());
+
+  const [lyricsOpen, setLyricsOpen] = useState(false);
+  const [lyricsMeta, setLyricsMeta] = useState("Nothing playing");
+  const [lyricsData, setLyricsData] = useState<LyricsResponse | null>(null);
+  const [lyricsLines, setLyricsLines] = useState<LyricLine[]>([]);
+  const [lyricsTimings, setLyricsTimings] = useState<LyricWordTiming[][]>([]);
+  const [activeLyricIndex, setActiveLyricIndex] = useState(-1);
+  const [activeWordIndex, setActiveWordIndex] = useState(-1);
+  const [lyricOffset, setLyricOffsetState] = useState(0);
+
+  const [popover, setPopover] = useState<PopoverState>({ open: false, track: null, rect: null, playlistId: null });
+  const [modal, setModal] = useState<ModalState>({ type: "none" });
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const [jamState, setJamState] = useState<JamClientState>(() => ({
+    active: false,
+    code: "",
+    clientId: "",
+    name: "",
+    hostId: "",
+    version: 0,
+    track: null,
+    playing: false,
+    basePos: 0,
+    receivedPerf: 0,
+    members: [],
+    needsGesture: false,
+  }));
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const installPromptRef = useRef<any>(null);
+
+  // Mutable refs for playback/recommendations/jam without stale closures
+  const storeRef = useRef(store);
+  storeRef.current = store;
+  const currentRef = useRef<Track | null>(null);
+  currentRef.current = current;
+  const loadingRef = useRef(false);
+  loadingRef.current = loadingTrack;
+  const lyricsOpenRef = useRef(false);
+  lyricsOpenRef.current = lyricsOpen;
+
+  const listsRef = useRef<Map<string, Track[]>>(new Map());
+  const registryRef = useRef<Map<string, Track>>(new Map());
+  const activeListRef = useRef<{ key: string | null; tracks: Track[]; index: number } | null>(null);
+  const sessionRef = useRef<{ track: Track; startedAt: number } | null>(null);
+  const recTokenRef = useRef(0);
+  const recSeedIdRef = useRef<string | null>(null);
+  const recPromiseRef = useRef<Promise<Track | null>>(Promise.resolve(null));
+  const queueRef = useRef<Track[]>([]);
+  const advancingRef = useRef(false);
+  const advanceTokenRef = useRef(0);
+  const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchQueryRef = useRef("");
+  const loadedLyricsIdRef = useRef<string | null>(null);
+  const lyricOffsetRef = useRef(0);
+  const lyricsLinesRef = useRef<LyricLine[]>([]);
+  const lyricsTimingsRef = useRef<LyricWordTiming[][]>([]);
+  const activeLyricRef = useRef(-1);
+  const activeWordRef = useRef(-1);
+
+  const jamRef = useRef({
+    active: false,
+    code: "",
+    clientId: "",
+    name: "",
+    hostId: "",
+    version: 0,
+    track: null as Track | null,
+    playing: false,
+    basePos: 0,
+    receivedPerf: 0,
+    members: [] as JamMemberInfo[],
+    applyingRemote: false,
+    switchingTrack: false,
+    cueTrackId: null as string | null,
+    needsFirstSync: false,
+    lastRemoteSeekAt: 0,
+    halfRttSec: 0.08,
+    needsGesture: false,
+    pendingSeek: null as number | null,
+    seekTimer: null as ReturnType<typeof setTimeout> | null,
+    remoteTimer: null as ReturnType<typeof setTimeout> | null,
+    driftTimer: null as ReturnType<typeof setInterval> | null,
+    pollTimer: null as ReturnType<typeof setInterval> | null,
+    eventSource: null as EventSource | null,
+  });
+
+  const updateStore = useCallback((updater: (prev: StoreState) => StoreState) => {
+    setStore((prev) => {
+      const next = updater(prev);
+      storeRef.current = next;
+      saveStoreToLS(next);
+      return next;
+    });
+  }, []);
+
+  const toast = useCallback((message: string, kind: ToastItem["kind"] = "", persist = false) => {
+    const id = createUuid();
+    setToasts((prev) => [...prev, { id, message, kind }]);
+    const dismiss = () => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    };
+    if (!persist) {
+      setTimeout(dismiss, 2800);
+    }
+    return dismiss;
+  }, []);
+
+  const updateToastText = useCallback((idPrefixMatch: string, newText: string) => {
+    setToasts((prev) =>
+      prev.map((t) => (t.kind === "downloading" && t.message.includes(idPrefixMatch) ? { ...t, message: newText } : t)),
+    );
+  }, []);
+
+  const syncJamSnapshot = useCallback(() => {
+    const j = jamRef.current;
+    setJamState({
+      active: j.active,
+      code: j.code,
+      clientId: j.clientId,
+      name: j.name,
+      hostId: j.hostId,
+      version: j.version,
+      track: j.track,
+      playing: j.playing,
+      basePos: j.basePos,
+      receivedPerf: j.receivedPerf,
+      members: [...j.members],
+      needsGesture: j.needsGesture,
+    });
+  }, []);
+
+  const copyText = useCallback(
+    async (text: string, label = "Copied") => {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast(label, "ok");
+      } catch {
+        toast(text, "ok");
+      }
+    },
+    [toast],
+  );
+
+  // Hydrate client state
+  useEffect(() => {
+    const loaded = loadStore();
+    storeRef.current = loaded;
+    setStore(loaded);
+
+    const cid = getOrCreateStorageId("tarang.jam.client");
+    jamRef.current.clientId = cid;
+    try {
+      jamRef.current.name = localStorage.getItem("tarang.jam.name") || "";
+    } catch {
+      /* ignore */
+    }
+    syncJamSnapshot();
+
+    const isStandalone =
+      window.matchMedia("(display-mode: standalone)").matches || (navigator as any).standalone === true;
+    setInstallVisible(!isStandalone);
+
+    setHydrated(true);
+  }, [syncJamSnapshot]);
+
+  // Register Service Worker & PWA install prompt
+  useEffect(() => {
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch((err) => {
+        console.error("[pwa] Service worker registration failed:", err);
+      });
+    }
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      installPromptRef.current = e;
+    };
+    const onAppInstalled = () => {
+      installPromptRef.current = null;
+      setInstallVisible(false);
+      toast("Tarang installed", "ok");
+    };
+    window.addEventListener("beforeinstallprompt", onBeforeInstall);
+    window.addEventListener("appinstalled", onAppInstalled);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", onBeforeInstall);
+      window.removeEventListener("appinstalled", onAppInstalled);
+    };
+  }, [toast]);
+
+  // Presence polling
+  useEffect(() => {
+    const visitorId = getOrCreateStorageId("tarang.presence.v1");
+    let pending = false;
+    const ping = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const data = await apiPost<{ activeVisitors: number }>("/api/presence", { id: visitorId });
+        const count = Number(data?.activeVisitors) || 1;
+        setPresenceText(`${count} online`);
+        setPresenceState("live");
+      } catch {
+        setPresenceText("Online count unavailable");
+        setPresenceState("unavailable");
+      } finally {
+        pending = false;
+      }
+    };
+    void ping();
+    const timer = setInterval(ping, 20_000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void ping();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, []);
+
+  const registerList = useCallback((key: string, tracks: Track[]) => {
+    const seen = new Set<string>();
+    const clean = tracks
+      .filter((t) => t && t.id && !seen.has(t.id) && seen.add(t.id))
+      .map((t) => {
+        const upgraded = { ...t, thumbnail: upgradeThumbnail(t.thumbnail) };
+        registryRef.current.set(upgraded.id, upgraded);
+        return upgraded;
+      });
+    listsRef.current.set(key, clean);
+    return clean;
+  }, []);
+
+  const expectedJamPos = useCallback(() => {
+    const j = jamRef.current;
+    if (!j.active) return 0;
+    const audio = audioRef.current;
+    const latencyComp = j.playing ? j.halfRttSec : 0;
+    const elapsed = j.playing ? Math.max(0, (performance.now() - j.receivedPerf) / 1000) : 0;
+    const raw = Math.max(0, j.basePos + elapsed + latencyComp);
+    const dur =
+      audio && Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : j.track?.duration || 0;
+    return dur > 0 ? Math.min(raw, dur) : raw;
+  }, []);
+
+  const applyRemoteSeek = useCallback((targetPos: number, minDelta = 0.25) => {
+    const audio = audioRef.current;
+    if (!audio || !Number.isFinite(targetPos) || targetPos < 0) return;
+    const j = jamRef.current;
+    j.applyingRemote = true;
+    j.lastRemoteSeekAt = performance.now();
+    if (j.remoteTimer) clearTimeout(j.remoteTimer);
+    try {
+      if (audio.readyState >= 1) {
+        const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+        const clamped = dur > 0 ? Math.min(targetPos, Math.max(0, dur - 0.3)) : targetPos;
+        if (Math.abs(audio.currentTime - clamped) > minDelta) {
+          audio.currentTime = clamped;
+        }
+      } else {
+        j.pendingSeek = targetPos;
+      }
+    } catch {
+      /* ignore seek before ready */
+    }
+    j.remoteTimer = setTimeout(() => {
+      j.applyingRemote = false;
+    }, 300);
+  }, []);
+
+  const getBufferedAhead = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio) return 0;
+    try {
+      const t = audio.currentTime || 0;
+      for (let i = 0; i < audio.buffered.length; i++) {
+        if (audio.buffered.start(i) <= t + 0.5 && audio.buffered.end(i) > t) {
+          return Math.max(0, audio.buffered.end(i) - t);
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return 0;
+  }, []);
+
+  const syncJamPlayback = useCallback(
+    (justStarted = false) => {
+      const audio = audioRef.current;
+      const j = jamRef.current;
+      if (!audio || !j.active || !j.track || !j.playing || audio.paused || loadingRef.current || j.applyingRemote || audio.seeking) {
+        return;
+      }
+      if (currentRef.current?.id !== j.track.id || audio.readyState < 3) return;
+
+      const expected = expectedJamPos();
+      const diff = expected - (audio.currentTime || 0);
+      const absDiff = Math.abs(diff);
+      const seekCooldownOk = performance.now() - j.lastRemoteSeekAt > 5500;
+
+      if (absDiff > (justStarted ? 1.2 : 2.4) && seekCooldownOk) {
+        if (audio.playbackRate !== 1) audio.playbackRate = 1;
+        applyRemoteSeek(expected + 0.15);
+        return;
+      }
+
+      if (absDiff > 0.25) {
+        const ahead = getBufferedAhead();
+        if (diff > 0 && ahead < 3.0) {
+          if (audio.playbackRate !== 1) audio.playbackRate = 1;
+          return;
+        }
+        if ("preservesPitch" in audio) audio.preservesPitch = true;
+        const rate = Math.max(0.95, Math.min(1.06, 1 + diff * 0.1));
+        if (Math.abs(audio.playbackRate - rate) > 0.01) audio.playbackRate = rate;
+      } else if (audio.playbackRate !== 1) {
+        audio.playbackRate = 1;
+      }
+    },
+    [applyRemoteSeek, expectedJamPos, getBufferedAhead],
+  );
+
+  const saveJamSession = useCallback((code: string, name: string) => {
+    try {
+      if (code) sessionStorage.setItem("tarang.jam.session", JSON.stringify({ code, name: name || "" }));
+      else sessionStorage.removeItem("tarang.jam.session");
+      if (name) localStorage.setItem("tarang.jam.name", name);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const leaveJamLocal = useCallback(
+    (notifyServer = true) => {
+      const j = jamRef.current;
+      const prevCode = j.code;
+      if (j.eventSource) {
+        j.eventSource.close();
+        j.eventSource = null;
+      }
+      if (j.driftTimer) clearInterval(j.driftTimer);
+      if (j.pollTimer) clearInterval(j.pollTimer);
+      if (audioRef.current && audioRef.current.playbackRate !== 1) {
+        audioRef.current.playbackRate = 1;
+      }
+      j.active = false;
+      j.cueTrackId = null;
+      j.code = "";
+      j.hostId = "";
+      j.version = 0;
+      j.track = null;
+      j.members = [];
+      j.needsGesture = false;
+      j.pendingSeek = null;
+      saveJamSession("", j.name);
+      syncJamSnapshot();
+
+      if (notifyServer && prevCode) {
+        apiPost("/api/jam/leave", { code: prevCode, clientId: j.clientId }).catch(() => {});
+      }
+    },
+    [saveJamSession, syncJamSnapshot],
+  );
+
+  const broadcastJamUpdate = useCallback(
+    async (action: string, patch: { track?: Track | null; playing?: boolean; position?: number } = {}) => {
+      const j = jamRef.current;
+      if (!j.active || !j.code) return;
+      if (patch.track) j.track = patch.track;
+      if (typeof patch.playing === "boolean") j.playing = patch.playing;
+      if (typeof patch.position === "number") {
+        j.basePos = patch.position;
+        j.receivedPerf = performance.now();
+      }
+
+      try {
+        const data = await apiPost<{ room?: JamRoom }>("/api/jam/update", {
+          code: j.code,
+          clientId: j.clientId,
+          name: j.name || undefined,
+          action,
+          ...patch,
+        });
+        if (data?.room) {
+          j.version = Math.max(j.version, data.room.version);
+          j.members = data.room.members || j.members;
+          syncJamSnapshot();
+        }
+      } catch (err: any) {
+        if (err?.message?.includes("not found") || err?.message?.includes("ended")) {
+          leaveJamLocal(false);
+          toast("Jam session ended", "err");
+        }
+      }
+    },
+    [leaveJamLocal, syncJamSnapshot, toast],
+  );
+
+  const broadcastJamSeek = useCallback(
+    (pos: number) => {
+      const j = jamRef.current;
+      const cur = currentRef.current;
+      const audio = audioRef.current;
+      if (!j.active || !cur || cur.id !== j.track?.id) return;
+      if (j.seekTimer) clearTimeout(j.seekTimer);
+      j.seekTimer = setTimeout(() => {
+        if (jamRef.current.active && currentRef.current?.id === jamRef.current.track?.id) {
+          void broadcastJamUpdate("seek", { playing: !(audio?.paused ?? true), position: Number(pos) || 0 });
+        }
+      }, 150);
+    },
+    [broadcastJamUpdate],
+  );
+
+  // Lyrics loading
+  const loadLyricsForTrack = useCallback(
+    async (track: Track | null) => {
+      if (!track) {
+        setLyricsMeta("Nothing playing");
+        setLyricsData(null);
+        setLyricsLines([]);
+        setLyricsTimings([]);
+        lyricsLinesRef.current = [];
+        lyricsTimingsRef.current = [];
+        return;
+      }
+      if (loadedLyricsIdRef.current === track.id && lyricsLinesRef.current.length > 0) {
+        return;
+      }
+      loadedLyricsIdRef.current = track.id;
+      const savedOffset = Number(storeRef.current.lyricOffsets?.[track.id]) || 0;
+      lyricOffsetRef.current = savedOffset;
+      setLyricOffsetState(savedOffset);
+      setLyricsMeta(`${track.artist} · searching…`);
+      setLyricsData(null);
+      setLyricsLines([]);
+      setLyricsTimings([]);
+      setActiveLyricIndex(-1);
+      setActiveWordIndex(-1);
+      activeLyricRef.current = -1;
+      activeWordRef.current = -1;
+      lyricsLinesRef.current = [];
+      lyricsTimingsRef.current = [];
+
+      try {
+        const params = new URLSearchParams({
+          id: track.id,
+          title: track.title,
+          artist: track.artist,
+          duration: String(track.duration || 0),
+        });
+        const data = await api<LyricsResponse>(`/api/lyrics?${params}`);
+        if (currentRef.current?.id !== track.id) return;
+
+        setLyricsData(data);
+        if (!data.found) {
+          setLyricsMeta(`${track.artist} · lyrics not found`);
+          return;
+        }
+        const source = data.source || "LRCLIB";
+        if (data.synced && data.lines.length) {
+          const timings = data.lines.map((line, i) => computeWordTimings(line, data.lines[i + 1]?.t));
+          lyricsLinesRef.current = data.lines;
+          lyricsTimingsRef.current = timings;
+          setLyricsLines(data.lines);
+          setLyricsTimings(timings);
+          setLyricsMeta(`${track.artist} · synced (${source})`);
+        } else {
+          setLyricsMeta(`${track.artist} · ${source}`);
+        }
+      } catch {
+        if (currentRef.current?.id !== track.id) return;
+        setLyricsMeta("Lyrics unavailable");
+        setLyricsData({ found: false, synced: false, lines: [], plain: "" });
+      }
+    },
+    [],
+  );
+
+  // Recommendations engine
+  const memoryTracks = useCallback(() => {
+    const s = storeRef.current;
+    return [
+      ...registryRef.current.values(),
+      ...s.recents,
+      ...Object.values(s.liked),
+      ...s.playlists.flatMap((pl) => pl.tracks || []),
+      ...s.journal,
+    ];
+  }, []);
+
+  const rankRecommendations = useCallback((candidates: Track[], seed: Track) => {
+    const s = storeRef.current;
+    const seen = new Set<string>();
+    const playedTracks = [seed, ...s.journal];
+    const unique = candidates.filter((track) => {
+      if (
+        !track?.id ||
+        track.id === seed.id ||
+        seen.has(track.id) ||
+        playedTracks.some((played) => sameRecommendedSong(track, played)) ||
+        AVOIDED_RECOMMENDATION_VARIANTS.test(track.title || "")
+      ) {
+        return false;
+      }
+      seen.add(track.id);
+      return true;
+    });
+    if (!unique.length) return [];
+    const playedIds = s.journal.map((e) => e.id);
+    return taste.rank(unique, { excludeIds: playedIds, seed, limit: 30 });
+  }, []);
+
+  const fetchRecommendations = useCallback(
+    async (seed: Track) => {
+      let candidates: Track[] = [];
+      try {
+        const data = await api<{ tracks?: Track[] }>(`/api/related?id=${encodeURIComponent(seed.id)}&limit=30`);
+        candidates = Array.isArray(data.tracks) ? data.tracks : [];
+      } catch {
+        /* ignore */
+      }
+
+      if (candidates.length < 15) {
+        const queries: string[] = [];
+        if (seed.artist && seed.artist !== "Unknown artist") {
+          queries.push(`${seed.artist} songs`, `${seed.artist} best`);
+        }
+        if (seed.title) queries.push(seed.title);
+        for (const q of queries) {
+          try {
+            const data = await api<{ tracks?: Track[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=20`);
+            if (Array.isArray(data.tracks)) candidates = [...candidates, ...data.tracks];
+          } catch {
+            /* ignore */
+          }
+          if (candidates.length >= 25) break;
+        }
+      }
+
+      candidates = [...candidates, ...memoryTracks()];
+      return rankRecommendations(candidates, seed);
+    },
+    [memoryTracks, rankRecommendations],
+  );
+
+  const findNextRecommendation = useCallback(
+    async (seed: Track): Promise<Track | null> => {
+      const s = storeRef.current;
+      while (queueRef.current.length > 0) {
+        const candidate = queueRef.current.shift();
+        if (candidate && candidate.id !== seed.id && !s.journal.some((p) => sameRecommendedSong(candidate, p))) {
+          return candidate;
+        }
+      }
+      const ranked = await fetchRecommendations(seed);
+      if (!ranked.length) return null;
+
+      if (s.shuffle) {
+        const pickIdx = Math.floor(Math.random() * Math.min(5, ranked.length));
+        const [picked] = ranked.splice(pickIdx, 1);
+        queueRef.current = ranked;
+        return picked;
+      }
+      const [first, ...rest] = ranked;
+      queueRef.current = rest;
+      return first;
+    },
+    [fetchRecommendations],
+  );
+
+  const prepareNextRecommendation = useCallback(
+    (seed: Track) => {
+      const token = ++recTokenRef.current;
+      recSeedIdRef.current = seed.id;
+      recPromiseRef.current = findNextRecommendation(seed)
+        .then((track) => (token === recTokenRef.current && currentRef.current?.id === seed.id ? track : null))
+        .catch(() => null);
+    },
+    [findNextRecommendation],
+  );
+
+  const finalizeSession = useCallback(() => {
+    const sess = sessionRef.current;
+    const audio = audioRef.current;
+    if (!sess || !audio) return;
+    const played = Number(audio.currentTime || 0);
+    const dur = Number(audio.duration || sess.track.duration || 0);
+    const ratio = dur ? played / dur : 0;
+    if (played > 3 && ratio > 0.02 && ratio < 0.2) {
+      taste.record("skip", sess.track, { ratio: Number(ratio.toFixed(2)) });
+    } else if (ratio >= 0.85) {
+      taste.record("complete", sess.track, { ratio: Number(ratio.toFixed(2)) });
+    }
+    sessionRef.current = null;
+  }, []);
+
+  const rememberRecent = useCallback(
+    (track: Track) => {
+      const playedAt = Date.now();
+      updateStore((prev) => ({
+        ...prev,
+        journal: [{ ...track, playedAt }, ...prev.journal].slice(0, 500),
+        recents: [track, ...prev.recents.filter((t) => t.id !== track.id)].slice(0, 40),
+      }));
+    },
+    [updateStore],
+  );
+
+  const nextTrackRef = useRef<(auto?: boolean, skipRepeat?: boolean) => Promise<void>>(async () => {});
+
+  const startTrack = useCallback(
+    async (
+      track: Track,
+      fromRecommendation = false,
+      jamOpts: { fromJam?: boolean; jamPlaying?: boolean; jamPos?: number } | null = null,
+    ) => {
+      const audio = audioRef.current;
+      if (!track || !audio) return;
+      if (!fromRecommendation) {
+        advanceTokenRef.current += 1;
+        advancingRef.current = false;
+      }
+      if (sessionRef.current) finalizeSession();
+
+      const cleanTrack = { ...track, thumbnail: upgradeThumbnail(track.thumbnail) };
+      currentRef.current = cleanTrack;
+      setCurrent(cleanTrack);
+      setLoadingTrack(true);
+      setCurrentTime(0);
+      setDuration(cleanTrack.duration || 0);
+      setBufferedPct(0);
+
+      prepareNextRecommendation(cleanTrack);
+      if (lyricsOpenRef.current) {
+        void loadLyricsForTrack(cleanTrack);
+      }
+
+      const j = jamRef.current;
+      if (j.active && !jamOpts?.fromJam) {
+        j.cueTrackId = cleanTrack.id;
+        void broadcastJamUpdate("cue", { track: cleanTrack, playing: false, position: 0 });
+      } else {
+        j.cueTrackId = null;
+      }
+
+      if (watchdogRef.current) clearTimeout(watchdogRef.current);
+      watchdogRef.current = setTimeout(() => {
+        if (currentRef.current?.id !== cleanTrack.id || !loadingRef.current || !audio.paused) return;
+        if (j.active && j.hostId !== j.clientId) return;
+        toast("This track isn't loading. Skipping.", "err");
+        void nextTrackRef.current(true, true);
+      }, 40_000);
+
+      j.switchingTrack = true;
+      if (jamOpts?.fromJam) {
+        j.pendingSeek = Number(jamOpts.jamPos) || 0;
+        j.needsFirstSync = jamOpts.jamPlaying !== false;
+      } else {
+        j.pendingSeek = null;
+        j.needsFirstSync = false;
+      }
+
+      audio.src = `/api/stream?id=${encodeURIComponent(cleanTrack.id)}`;
+      audio.load();
+      try {
+        if (jamOpts?.fromJam && jamOpts.jamPlaying === false) {
+          j.applyingRemote = true;
+          audio.pause();
+          setTimeout(() => {
+            j.applyingRemote = false;
+          }, 150);
+        } else {
+          await audio.play();
+          taste.record("play", cleanTrack);
+          sessionRef.current = { track: cleanTrack, startedAt: Date.now() };
+          rememberRecent(cleanTrack);
+          if (j.active && j.needsGesture) {
+            j.needsGesture = false;
+            syncJamSnapshot();
+          }
+        }
+      } catch (err: any) {
+        if (err && err.name === "NotAllowedError" && j.active) {
+          j.needsGesture = true;
+          syncJamSnapshot();
+          toast("Tap “Tap to sync audio” to listen with the Jam", "ok");
+        } else if (err && err.name !== "AbortError" && err.name !== "NotAllowedError") {
+          toast("Couldn't start playback.", "err");
+        }
+      } finally {
+        j.switchingTrack = false;
+      }
+    },
+    [broadcastJamUpdate, finalizeSession, loadLyricsForTrack, prepareNextRecommendation, rememberRecent, syncJamSnapshot, toast],
+  );
+
+  const nextTrack = useCallback(
+    async (auto = false, skipRepeat = false) => {
+      const seed = currentRef.current;
+      const audio = audioRef.current;
+      if (!seed || !audio || advancingRef.current) return;
+
+      if (storeRef.current.repeat === "one" && auto && !skipRepeat) {
+        audio.currentTime = 0;
+        audio.play().catch(() => {});
+        return;
+      }
+
+      const activeList = activeListRef.current;
+      if (activeList && activeList.tracks.length) {
+        const list = activeList.tracks;
+        let nextIndex = -1;
+        if (storeRef.current.shuffle) {
+          if (list.length > 1) {
+            do {
+              nextIndex = Math.floor(Math.random() * list.length);
+            } while (nextIndex === activeList.index);
+          } else {
+            nextIndex = 0;
+          }
+        } else {
+          nextIndex = activeList.index + 1;
+        }
+
+        if (nextIndex >= 0 && nextIndex < list.length) {
+          activeList.index = nextIndex;
+          await startTrack(list[nextIndex]);
+          return;
+        } else if (nextIndex >= list.length && auto) {
+          activeList.index = 0;
+          await startTrack(list[0]);
+          return;
+        }
+      }
+
+      advancingRef.current = true;
+      const requestId = ++advanceTokenRef.current;
+      try {
+        if (recSeedIdRef.current !== seed.id) prepareNextRecommendation(seed);
+        const requestToken = recTokenRef.current;
+        const next = await recPromiseRef.current;
+        if (
+          currentRef.current?.id !== seed.id ||
+          recTokenRef.current !== requestToken ||
+          advanceTokenRef.current !== requestId
+        ) {
+          return;
+        }
+        if (!next) {
+          toast("No new recommendation found. Try Next again.", "err");
+          return;
+        }
+        await startTrack(next, true);
+      } finally {
+        if (advanceTokenRef.current === requestId) advancingRef.current = false;
+      }
+    },
+    [prepareNextRecommendation, startTrack, toast],
+  );
+  nextTrackRef.current = nextTrack;
+
+  const prevTrack = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (audio.currentTime > 4) {
+      audio.currentTime = 0;
+      broadcastJamSeek(0);
+      return;
+    }
+    const activeList = activeListRef.current;
+    if (activeList && activeList.tracks.length) {
+      const prevIdx = activeList.index - 1;
+      if (prevIdx >= 0) {
+        activeList.index = prevIdx;
+        void startTrack(activeList.tracks[prevIdx]);
+        return;
+      }
+    }
+    const previous = storeRef.current.journal.find((e) => e.id !== currentRef.current?.id);
+    if (previous) void startTrack(previous);
+    else {
+      audio.currentTime = 0;
+      broadcastJamSeek(0);
+    }
+  }, [broadcastJamSeek, startTrack]);
+
+  const playFromList = useCallback(
+    (list: Track[], index: number, listKey: string | null = null) => {
+      if (!list || !list.length) return;
+      const i = Math.max(0, Math.min(index, list.length - 1));
+      activeListRef.current = { key: listKey, tracks: [...list], index: i };
+      void startTrack(list[i]);
+    },
+    [startTrack],
+  );
+
+  const startRadio = useCallback(
+    async (seed: Track) => {
+      if (!seed) return;
+      setPopover({ open: false, track: null, rect: null, playlistId: null });
+      toast(`Radio · ${seed.artist}`, "ok");
+      activeListRef.current = null;
+      queueRef.current = [];
+      await startTrack(seed);
+      fetchRecommendations(seed)
+        .then((recs) => {
+          if (currentRef.current?.id === seed.id) queueRef.current = recs;
+        })
+        .catch(() => {});
+    },
+    [fetchRecommendations, startTrack, toast],
+  );
+
+  const togglePlay = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio || !currentRef.current) return;
+    const j = jamRef.current;
+    if (audio.paused) {
+      audio.play().catch(() => {});
+      if (j.active) {
+        j.cueTrackId = null;
+        void broadcastJamUpdate("play", { playing: true, position: audio.currentTime || 0 });
+      }
+    } else {
+      audio.pause();
+      if (j.active) {
+        j.cueTrackId = null;
+        void broadcastJamUpdate("pause", { playing: false, position: audio.currentTime || 0 });
+      }
+    }
+  }, [broadcastJamUpdate]);
+
+  const seekToRatio = useCallback((ratio: number) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : currentRef.current?.duration || 0;
+    if (!dur) return;
+    const target = Math.max(0, Math.min(1, ratio)) * dur;
+    audio.currentTime = target;
+    setCurrentTime(target);
+  }, []);
+
+  const commitSeek = useCallback(() => {
+    const audio = audioRef.current;
+    if (audio) broadcastJamSeek(audio.currentTime || 0);
+  }, [broadcastJamSeek]);
+
+  const seekToTime = useCallback(
+    (seconds: number) => {
+      const audio = audioRef.current;
+      if (!audio) return;
+      const t = Math.max(0, seconds);
+      audio.currentTime = t;
+      setCurrentTime(t);
+      if (audio.paused) audio.play().catch(() => {});
+      broadcastJamSeek(t);
+    },
+    [broadcastJamSeek],
+  );
+
+  // Jam state application & SSE
+  const applyJamState = useCallback(
+    (room: JamRoom, forceTrackSync = false) => {
+      if (!room || !room.code) return;
+      const j = jamRef.current;
+      const audio = audioRef.current;
+      const sameTrackLoaded = Boolean(j.active && currentRef.current?.id && currentRef.current.id === room.track?.id);
+      if (j.active && room.code === j.code && room.version <= j.version && !forceTrackSync) {
+        return;
+      }
+
+      if (sameTrackLoaded && !forceTrackSync) {
+        if (room.lastActorId === j.clientId || room.lastAction === "join" || room.lastAction === "leave") {
+          j.hostId = room.hostId;
+          j.version = room.version;
+          j.members = Array.isArray(room.members) ? room.members : [];
+          syncJamSnapshot();
+          return;
+        }
+      }
+
+      j.active = true;
+      j.code = room.code;
+      j.hostId = room.hostId;
+      j.version = room.version;
+      j.members = Array.isArray(room.members) ? room.members : [];
+      j.track = room.track || null;
+      j.playing = Boolean(room.playing);
+      j.basePos = Number(room.currentPosition ?? room.position ?? 0);
+      j.receivedPerf = performance.now();
+
+      syncJamSnapshot();
+
+      if (!room.track || !room.track.id || !audio) return;
+
+      const targetPos = expectedJamPos();
+      if (currentRef.current?.id !== room.track.id) {
+        void startTrack(room.track, false, {
+          fromJam: true,
+          jamPlaying: j.playing,
+          jamPos: targetPos,
+        });
+        return;
+      }
+
+      j.applyingRemote = true;
+      if (j.remoteTimer) clearTimeout(j.remoteTimer);
+
+      const isExplicitSeek = room.lastAction === "seek";
+      if (Math.abs((audio.currentTime || 0) - targetPos) > (isExplicitSeek ? 0.5 : 2.0)) {
+        applyRemoteSeek(targetPos + (j.playing ? 0.12 : 0));
+      }
+
+      if (j.playing && audio.paused) {
+        j.needsFirstSync = true;
+        audio
+          .play()
+          .then(() => {
+            if (j.needsGesture) {
+              j.needsGesture = false;
+              syncJamSnapshot();
+            }
+          })
+          .catch((err: any) => {
+            if (err && err.name === "NotAllowedError") {
+              j.needsGesture = true;
+              syncJamSnapshot();
+            }
+          });
+      } else if (!j.playing && !audio.paused) {
+        if (audio.playbackRate !== 1) audio.playbackRate = 1;
+        audio.pause();
+      }
+
+      j.remoteTimer = setTimeout(() => {
+        j.applyingRemote = false;
+      }, 250);
+    },
+    [applyRemoteSeek, expectedJamPos, startTrack, syncJamSnapshot],
+  );
+
+  const connectJamSSE = useCallback(
+    (code: string) => {
+      const j = jamRef.current;
+      if (j.eventSource) {
+        j.eventSource.close();
+        j.eventSource = null;
+      }
+      if (j.driftTimer) clearInterval(j.driftTimer);
+      if (j.pollTimer) clearInterval(j.pollTimer);
+
+      const params = new URLSearchParams({
+        code,
+        clientId: j.clientId,
+        ...(j.name ? { name: j.name } : {}),
+      });
+
+      const es = new EventSource(`/api/jam/events?${params.toString()}`);
+      j.eventSource = es;
+
+      es.addEventListener("state", (event: MessageEvent) => {
+        try {
+          const room = JSON.parse(event.data) as JamRoom;
+          applyJamState(room);
+        } catch {
+          /* ignore */
+        }
+      });
+
+      j.driftTimer = setInterval(() => {
+        syncJamPlayback(false);
+      }, 2000);
+
+      j.pollTimer = setInterval(async () => {
+        if (!j.active || !j.code) return;
+        try {
+          const t0 = performance.now();
+          const data = await api<{ room: JamRoom }>(
+            `/api/jam/state?code=${encodeURIComponent(j.code)}&clientId=${encodeURIComponent(j.clientId)}`,
+          );
+          j.halfRttSec = Math.max(0.02, Math.min(0.45, (performance.now() - t0) / 2000));
+          if (data?.room) applyJamState(data.room);
+        } catch (err: any) {
+          if (err?.message?.includes("not found") || err?.message?.includes("ended")) {
+            leaveJamLocal(false);
+          }
+        }
+      }, 8_000);
+    },
+    [applyJamState, leaveJamLocal, syncJamPlayback],
+  );
+
+  const createJam = useCallback(
+    async (displayName = "") => {
+      const j = jamRef.current;
+      const audio = audioRef.current;
+      const name = displayName.trim();
+      if (name) j.name = name;
+      const t0 = performance.now();
+      const data = await apiPost<{ room: JamRoom }>("/api/jam/create", {
+        clientId: j.clientId,
+        name: j.name || "Host",
+        track: currentRef.current || null,
+        playing: Boolean(currentRef.current && audio && !audio.paused),
+        position: Number(audio?.currentTime || 0),
+      });
+      j.halfRttSec = Math.max(0.02, Math.min(0.45, (performance.now() - t0) / 2000));
+      j.version = 0;
+      j.needsGesture = false;
+      saveJamSession(data.room.code, j.name);
+      applyJamState(data.room, false);
+      connectJamSSE(data.room.code);
+      toast(`Jam started · Code ${data.room.code}`, "ok");
+    },
+    [applyJamState, connectJamSSE, saveJamSession, toast],
+  );
+
+  const joinJam = useCallback(
+    async (rawCode: string, displayName = "") => {
+      const j = jamRef.current;
+      const code = String(rawCode || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      if (code.length < 4) throw new Error("Enter a valid 6-character Jam code.");
+      const name = displayName.trim();
+      if (name) j.name = name;
+
+      const t0 = performance.now();
+      const data = await apiPost<{ room: JamRoom }>("/api/jam/join", {
+        code,
+        clientId: j.clientId,
+        name: j.name || undefined,
+      });
+      j.halfRttSec = Math.max(0.02, Math.min(0.45, (performance.now() - t0) / 2000));
+      j.version = 0;
+      j.needsGesture = false;
+      saveJamSession(data.room.code, j.name);
+      applyJamState(data.room, true);
+      connectJamSSE(data.room.code);
+      toast(`Joined Jam ${data.room.code}`, "ok");
+    },
+    [applyJamState, connectJamSSE, saveJamSession, toast],
+  );
+
+  const syncJamAudioGesture = useCallback(async () => {
+    const j = jamRef.current;
+    const audio = audioRef.current;
+    if (!j.active || !audio) return;
+    j.needsGesture = false;
+    syncJamSnapshot();
+    applyRemoteSeek(expectedJamPos());
+    if (j.playing) {
+      try {
+        await audio.play();
+        applyRemoteSeek(expectedJamPos());
+        toast("Synced with Jam", "ok");
+      } catch {
+        j.needsGesture = true;
+        syncJamSnapshot();
+      }
+    }
+  }, [applyRemoteSeek, expectedJamPos, syncJamSnapshot, toast]);
+
+  // Auto-join from ?jam=CODE or sessionStorage on hydration
+  useEffect(() => {
+    if (!hydrated) return;
+    const params = new URLSearchParams(window.location.search);
+    const urlCode = params.get("jam");
+    if (urlCode) {
+      params.delete("jam");
+      const clean = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}${window.location.hash}`;
+      window.history.replaceState(null, "", clean);
+      joinJam(urlCode).catch((err: any) => toast(err.message || "Jam link expired", "err"));
+      return;
+    }
+    try {
+      const saved = JSON.parse(sessionStorage.getItem("tarang.jam.session") || "null");
+      if (saved?.code) {
+        joinJam(saved.code, saved.name || "").catch(() => saveJamSession("", jamRef.current.name));
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [hydrated, joinJam, saveJamSession, toast]);
+
+  // Create & wire <audio> element once
+  useEffect(() => {
+    const audio = new Audio();
+    audio.preload = "auto";
+    audio.volume = storeRef.current.muted ? 0 : storeRef.current.volume;
+    audio.muted = storeRef.current.muted;
+    audioRef.current = audio;
+
+    const updateProgress = () => {
+      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : currentRef.current?.duration || 0;
+      const cur = Math.min(audio.currentTime || 0, dur || audio.currentTime || 0);
+      setCurrentTime(cur);
+      setDuration(dur);
+      if (audio.buffered.length && dur) {
+        const end = audio.buffered.end(audio.buffered.length - 1);
+        setBufferedPct(Math.min(100, (end / dur) * 100));
+      } else {
+        setBufferedPct(0);
+      }
+    };
+
+    const onLoadedMetadata = () => {
+      if (watchdogRef.current) clearTimeout(watchdogRef.current);
+      setLoadingTrack(false);
+      const j = jamRef.current;
+      if (j.active && j.pendingSeek != null) {
+        const target = expectedJamPos() + (j.playing ? 0.12 : 0);
+        j.pendingSeek = null;
+        applyRemoteSeek(target);
+      }
+      updateProgress();
+    };
+
+    const onPlay = () => {
+      setIsPlaying(true);
+      const j = jamRef.current;
+      if (j.active && j.needsGesture && currentRef.current?.id === j.track?.id) {
+        j.needsGesture = false;
+        syncJamSnapshot();
+        applyRemoteSeek(expectedJamPos() + 0.12);
+      }
+      if ("mediaSession" in navigator) {
+        try {
+          navigator.mediaSession.playbackState = "playing";
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+
+    const onPause = () => {
+      setIsPlaying(false);
+      if (audio.playbackRate !== 1) audio.playbackRate = 1;
+      if ("mediaSession" in navigator) {
+        try {
+          navigator.mediaSession.playbackState = "paused";
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+
+    const onPlaying = () => {
+      if (watchdogRef.current) clearTimeout(watchdogRef.current);
+      setLoadingTrack(false);
+      setIsPlaying(true);
+      const j = jamRef.current;
+      if (j.active && currentRef.current?.id === j.track?.id) {
+        if (j.cueTrackId === currentRef.current?.id) {
+          j.cueTrackId = null;
+          void broadcastJamUpdate("play", { track: currentRef.current, playing: true, position: audio.currentTime || 0 });
+        } else if (!j.applyingRemote && j.needsFirstSync) {
+          j.needsFirstSync = false;
+          syncJamPlayback(true);
+        }
+      }
+    };
+
+    const onEnded = () => {
+      if (sessionRef.current) {
+        taste.record("complete", sessionRef.current.track, { ratio: 1 });
+        sessionRef.current = null;
+      }
+      const j = jamRef.current;
+      if (j.active && j.hostId && j.hostId !== j.clientId) return;
+      void nextTrackRef.current(true);
+    };
+
+    const onError = () => {
+      if (watchdogRef.current) clearTimeout(watchdogRef.current);
+      setLoadingTrack(false);
+      const track = currentRef.current;
+      if (!track) return;
+      const j = jamRef.current;
+      if (j.active && j.hostId && j.hostId !== j.clientId) {
+        toast("Couldn't stream Jam track on this device.", "err");
+        return;
+      }
+      toast("Couldn't play this track. Skipping.", "err");
+      void nextTrackRef.current(true, true);
+    };
+
+    audio.addEventListener("loadedmetadata", onLoadedMetadata);
+    audio.addEventListener("timeupdate", updateProgress);
+    audio.addEventListener("progress", updateProgress);
+    audio.addEventListener("play", onPlay);
+    audio.addEventListener("pause", onPause);
+    audio.addEventListener("playing", onPlaying);
+    audio.addEventListener("ended", onEnded);
+    audio.addEventListener("error", onError);
+
+    return () => {
+      audio.pause();
+      audio.src = "";
+      audio.removeEventListener("loadedmetadata", onLoadedMetadata);
+      audio.removeEventListener("timeupdate", updateProgress);
+      audio.removeEventListener("progress", updateProgress);
+      audio.removeEventListener("play", onPlay);
+      audio.removeEventListener("pause", onPause);
+      audio.removeEventListener("playing", onPlaying);
+      audio.removeEventListener("ended", onEnded);
+      audio.removeEventListener("error", onError);
+    };
+  }, [applyRemoteSeek, broadcastJamUpdate, expectedJamPos, syncJamPlayback, syncJamSnapshot, toast]);
+
+  // Update MediaSession metadata when track changes
+  useEffect(() => {
+    if (!current || !("mediaSession" in navigator)) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: current.title,
+        artist: current.artist,
+        album: "Tarang",
+        artwork: [{ src: current.thumbnail, sizes: "512x512", type: "image/jpeg" }],
+      });
+    } catch {
+      /* ignore */
+    }
+  }, [current]);
+
+  // Synced Lyrics rAF ticker
+  useEffect(() => {
+    if (!lyricsOpen) return;
+    let frame = 0;
+    const tick = () => {
+      const audio = audioRef.current;
+      const lines = lyricsLinesRef.current;
+      const timings = lyricsTimingsRef.current;
+      if (audio && lines.length) {
+        const time = audio.currentTime + 0.12 + lyricOffsetRef.current;
+        let idx = -1;
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i].t <= time) idx = i;
+          else break;
+        }
+        if (idx !== activeLyricRef.current) {
+          activeLyricRef.current = idx;
+          setActiveLyricIndex(idx);
+          activeWordRef.current = -1;
+          setActiveWordIndex(-1);
+        }
+        const timing = idx >= 0 ? timings[idx] : null;
+        if (timing) {
+          let word = -1;
+          for (let i = 0; i < timing.length; i++) {
+            if (timing[i].start <= time) word = i;
+            else break;
+          }
+          if (word !== activeWordRef.current) {
+            activeWordRef.current = word;
+            setActiveWordIndex(word);
+          }
+        }
+      }
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [lyricsOpen]);
+
+  const openLyrics = useCallback(
+    (show: boolean) => {
+      if (show && !currentRef.current) return;
+      setLyricsOpen(show);
+      document.body.classList.toggle("stage-open", show);
+      if (show && currentRef.current) {
+        void loadLyricsForTrack(currentRef.current);
+      }
+    },
+    [loadLyricsForTrack],
+  );
+
+  const shiftLyricOffset = useCallback(
+    (delta: number, reset = false) => {
+      const id = currentRef.current?.id;
+      if (!id) return;
+      const next = reset ? 0 : lyricOffsetRef.current + delta;
+      const clamped = Math.max(-30, Math.min(30, Math.round(next * 10) / 10));
+      lyricOffsetRef.current = clamped;
+      setLyricOffsetState(clamped);
+      updateStore((prev) => {
+        const offsets = { ...prev.lyricOffsets };
+        if (Math.abs(clamped) < 0.01) delete offsets[id];
+        else offsets[id] = clamped;
+        return { ...prev, lyricOffsets: offsets };
+      });
+      toast(`Lyrics sync ${clamped > 0 ? "+" : ""}${clamped.toFixed(1)}s`, "ok");
+    },
+    [toast, updateStore],
+  );
+
+  const setView = useCallback((name: ViewName, params: { id?: string } = {}) => {
+    setViewState(name);
+    setViewParams(params);
+    setSidebarOpen(false);
+    if (mainRef.current) mainRef.current.scrollTop = 0;
+  }, []);
+
+  const runSearch = useCallback(
+    async (raw: string) => {
+      const q = raw.trim();
+      if (q.length < 2) return;
+      searchQueryRef.current = q;
+      setSearchQuery(q);
+      taste.recordSearch(q);
+      setView("search");
+      setSearchLoading(true);
+      setSearchError(null);
+      try {
+        const data = await api<{ tracks: Track[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=28`);
+        if (searchQueryRef.current !== q) return;
+        const clean = registerList("results", data.tracks || []);
+        setSearchResults(clean);
+      } catch (err: any) {
+        if (searchQueryRef.current !== q) return;
+        setSearchError(err.message || "Search failed");
+      } finally {
+        if (searchQueryRef.current === q) setSearchLoading(false);
+      }
+    },
+    [registerList, setView],
+  );
+
+  const setVolume = useCallback(
+    (vol: number) => {
+      const clamped = Math.max(0, Math.min(1, vol));
+      if (audioRef.current) {
+        audioRef.current.volume = clamped;
+        audioRef.current.muted = false;
+      }
+      updateStore((prev) => ({ ...prev, volume: clamped, muted: clamped === 0 }));
+    },
+    [updateStore],
+  );
+
+  const toggleMute = useCallback(() => {
+    const nextMuted = !storeRef.current.muted;
+    if (audioRef.current) audioRef.current.muted = nextMuted;
+    updateStore((prev) => ({ ...prev, muted: nextMuted }));
+  }, [updateStore]);
+
+  const toggleShuffle = useCallback(() => {
+    const next = !storeRef.current.shuffle;
+    updateStore((prev) => ({ ...prev, shuffle: next }));
+    toast(next ? "Shuffle on" : "Shuffle off");
+  }, [toast, updateStore]);
+
+  const toggleRepeat = useCallback(() => {
+    const next = storeRef.current.repeat === "off" ? "one" : "off";
+    updateStore((prev) => ({ ...prev, repeat: next }));
+    toast(next === "off" ? "Repeat off" : "Repeat this track");
+  }, [toast, updateStore]);
+
+  const toggleLike = useCallback(
+    (track = currentRef.current) => {
+      if (!track) return;
+      const isLiked = Boolean(storeRef.current.liked[track.id]);
+      taste.record(isLiked ? "unlike" : "like", track);
+      updateStore((prev) => {
+        const liked = { ...prev.liked };
+        if (isLiked) delete liked[track.id];
+        else liked[track.id] = track;
+        return { ...prev, liked };
+      });
+      toast(isLiked ? "Removed from liked songs" : "Added to liked songs", isLiked ? "" : "ok");
+    },
+    [toast, updateStore],
+  );
+
+  const dislikeTrack = useCallback(
+    (track: Track) => {
+      taste.dislike(track);
+      toast("We'll play less like this", "ok");
+      if (currentRef.current?.id === track.id) void nextTrack(false);
+    },
+    [nextTrack, toast],
+  );
+
+  const downloadTrack = useCallback(
+    async (track: Track) => {
+      if (!track || !track.id) return;
+      if (storeRef.current.downloads[track.id]) {
+        toast(`Already downloaded “${track.title}”`);
+        return;
+      }
+      if (activeDownloads.has(track.id)) {
+        toast(`Downloading “${track.title}”…`, "downloading", true);
+        return;
+      }
+
+      setActiveDownloads((prev) => new Set(prev).add(track.id));
+      const dismiss = toast(`Downloading “${track.title}”… (0%)`, "downloading", true);
+
+      try {
+        const { blob, mime } = await fetchTrackAudioBlob(track.id, (pct) => {
+          updateToastText(`Downloading “${track.title}”`, `Downloading “${track.title}”… (${pct}%)`);
+        });
+        if (!blob || !blob.size) throw new Error("Empty audio received");
+        await cacheAudioBlob(track.id, blob, mime);
+        updateStore((prev) => ({
+          ...prev,
+          downloads: {
+            ...prev.downloads,
+            [track.id]: { ...track, downloadedAt: Date.now(), sizeBytes: blob.size },
+          },
+        }));
+        dismiss();
+        toast(`Downloaded “${track.title}” for offline play`, "ok");
+      } catch (err: any) {
+        dismiss();
+        toast(`Couldn't download: ${err?.message || "Network error"}`, "err");
+      } finally {
+        setActiveDownloads((prev) => {
+          const next = new Set(prev);
+          next.delete(track.id);
+          return next;
+        });
+      }
+    },
+    [activeDownloads, toast, updateStore, updateToastText],
+  );
+
+  const removeDownload = useCallback(
+    async (track: Track) => {
+      if (!track || !track.id) return;
+      try {
+        await deleteCachedAudio(track.id);
+        updateStore((prev) => {
+          const downloads = { ...prev.downloads };
+          delete downloads[track.id];
+          return { ...prev, downloads };
+        });
+        toast(`Removed “${track.title}” from downloads`);
+      } catch (err) {
+        console.error("[offline] Remove error:", err);
+      }
+    },
+    [toast, updateStore],
+  );
+
+  const createPlaylist = useCallback(
+    (name: string, initialTrack: Track | null = null) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const playlist: Playlist = {
+        id: `pl_${Date.now().toString(36)}`,
+        name: trimmed,
+        tracks: initialTrack ? [initialTrack] : [],
+      };
+      updateStore((prev) => ({ ...prev, playlists: [...prev.playlists, playlist] }));
+      toast(`Playlist “${playlist.name}” created${initialTrack ? ` with “${initialTrack.title}”` : ""}`, "ok");
+    },
+    [toast, updateStore],
+  );
+
+  const addTrackToPlaylist = useCallback(
+    (playlistId: string, track: Track) => {
+      const target = storeRef.current.playlists.find((p) => p.id === playlistId);
+      if (!target) return;
+      if (target.tracks.some((t) => t.id === track.id)) {
+        toast("Already in that playlist");
+        return;
+      }
+      taste.record("playlist", track);
+      updateStore((prev) => ({
+        ...prev,
+        playlists: prev.playlists.map((pl) =>
+          pl.id === playlistId ? { ...pl, tracks: [...pl.tracks, track] } : pl,
+        ),
+      }));
+      toast(`Added to “${target.name}”`, "ok");
+    },
+    [toast, updateStore],
+  );
+
+  const removeTrackFromPlaylist = useCallback(
+    (playlistId: string, trackId: string) => {
+      const target = storeRef.current.playlists.find((p) => p.id === playlistId);
+      updateStore((prev) => ({
+        ...prev,
+        playlists: prev.playlists.map((pl) =>
+          pl.id === playlistId ? { ...pl, tracks: pl.tracks.filter((t) => t.id !== trackId) } : pl,
+        ),
+      }));
+      if (target) toast(`Removed from ${target.name}`);
+    },
+    [toast, updateStore],
+  );
+
+  const deletePlaylist = useCallback(
+    (playlistId: string) => {
+      const target = storeRef.current.playlists.find((p) => p.id === playlistId);
+      updateStore((prev) => ({
+        ...prev,
+        playlists: prev.playlists.filter((pl) => pl.id !== playlistId),
+      }));
+      setView("library");
+      if (target) toast(`Deleted “${target.name}”`);
+    },
+    [setView, toast, updateStore],
+  );
+
+  const resetTaste = useCallback(() => {
+    taste.reset();
+    toast("Taste profile cleared");
+    updateStore((prev) => ({ ...prev }));
+  }, [toast, updateStore]);
+
+  const handleInstallClick = useCallback(async () => {
+    const isStandalone =
+      window.matchMedia("(display-mode: standalone)").matches || (navigator as any).standalone === true;
+    if (isStandalone) {
+      toast("Tarang is already installed");
+      return;
+    }
+    const prompt = installPromptRef.current;
+    if (!prompt) {
+      setModal({ type: "install-help" });
+      return;
+    }
+    installPromptRef.current = null;
+    try {
+      await prompt.prompt();
+      const choice = await prompt.userChoice;
+      if (choice.outcome === "accepted") toast("Tarang is installing", "ok");
+    } catch {
+      toast("Could not open the install prompt", "err");
+    }
+  }, [toast]);
+
+  // Global keyboard shortcuts & MediaSession handlers
+  useEffect(() => {
+    if ("mediaSession" in navigator) {
+      try {
+        navigator.mediaSession.setActionHandler("play", () => {
+          if (audioRef.current?.paused) togglePlay();
+        });
+        navigator.mediaSession.setActionHandler("pause", () => {
+          if (audioRef.current && !audioRef.current.paused) togglePlay();
+        });
+        navigator.mediaSession.setActionHandler("nexttrack", () => void nextTrack(false));
+        navigator.mediaSession.setActionHandler("previoustrack", prevTrack);
+        navigator.mediaSession.setActionHandler("seekto", (details) => {
+          if (details.seekTime != null && audioRef.current) {
+            audioRef.current.currentTime = details.seekTime;
+            broadcastJamSeek(details.seekTime);
+          }
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const typing =
+        target && (/^(input|textarea)$/i.test(target.tagName) || target.isContentEditable);
+
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+      if (event.key === "Escape") {
+        setPopover({ open: false, track: null, rect: null, playlistId: null });
+        setModal({ type: "none" });
+        openLyrics(false);
+        return;
+      }
+      if (typing) return;
+
+      const audio = audioRef.current;
+      if (event.code === "Space") {
+        event.preventDefault();
+        togglePlay();
+      } else if (event.key === "ArrowRight" && event.shiftKey) {
+        void nextTrack(false);
+      } else if (event.key === "ArrowLeft" && event.shiftKey) {
+        prevTrack();
+      } else if (event.key === "ArrowRight" && audio?.duration) {
+        audio.currentTime = Math.min(audio.duration, audio.currentTime + 5);
+        broadcastJamSeek(audio.currentTime);
+      } else if (event.key === "ArrowLeft" && audio?.duration) {
+        audio.currentTime = Math.max(0, audio.currentTime - 5);
+        broadcastJamSeek(audio.currentTime);
+      } else if (event.key.toLowerCase() === "m") {
+        toggleMute();
+      } else if (event.key.toLowerCase() === "l") {
+        toggleLike();
+      } else if (event.key === "/") {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    };
+
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [broadcastJamSeek, nextTrack, openLyrics, prevTrack, toggleLike, toggleMute, togglePlay]);
+
+  const openTrackMenu = useCallback((track: Track, rect: DOMRect, playlistId: string | null = null) => {
+    setPopover({
+      open: true,
+      track,
+      rect: { right: rect.right, bottom: rect.bottom, top: rect.top },
+      playlistId,
+    });
+  }, []);
+
+  const closePopover = useCallback(() => {
+    setPopover({ open: false, track: null, rect: null, playlistId: null });
+  }, []);
+
+  const value = useMemo<TarangContextValue>(
+    () => ({
+      store,
+      view,
+      viewParams,
+      setView,
+      searchQuery,
+      setSearchQuery,
+      runSearch,
+      searchResults,
+      searchLoading,
+      searchError,
+      sidebarOpen,
+      setSidebarOpen,
+      scrolled,
+      setScrolled,
+      mainRef,
+      searchInputRef,
+      presenceText,
+      presenceState,
+      installVisible,
+      handleInstallClick,
+      current,
+      loadingTrack,
+      isPlaying,
+      currentTime,
+      duration,
+      bufferedPct,
+      activeDownloads,
+      registerList,
+      playFromList,
+      startTrack,
+      startRadio,
+      togglePlay,
+      nextTrack,
+      prevTrack,
+      seekToRatio,
+      commitSeek,
+      seekToTime,
+      setVolume,
+      toggleMute,
+      toggleShuffle,
+      toggleRepeat,
+      toggleLike,
+      dislikeTrack,
+      downloadTrack,
+      removeDownload,
+      createPlaylist,
+      addTrackToPlaylist,
+      removeTrackFromPlaylist,
+      deletePlaylist,
+      resetTaste,
+      lyricsOpen,
+      openLyrics,
+      lyricsMeta,
+      lyricsData,
+      lyricsLines,
+      lyricsTimings,
+      activeLyricIndex,
+      activeWordIndex,
+      lyricOffset,
+      shiftLyricOffset,
+      popover,
+      openTrackMenu,
+      closePopover,
+      modal,
+      openNewPlaylistModal: (track = null) => setModal({ type: "new-playlist", track }),
+      openAddToPlaylistModal: (track) => setModal({ type: "add-to-playlist", track }),
+      openJamModal: () => setModal({ type: "jam" }),
+      closeModal: () => setModal({ type: "none" }),
+      toasts,
+      toast,
+      jamState,
+      createJam,
+      joinJam,
+      leaveJam: () => leaveJamLocal(true),
+      syncJamAudioGesture,
+      copyText,
+    }),
+    [
+      store,
+      view,
+      viewParams,
+      setView,
+      searchQuery,
+      runSearch,
+      searchResults,
+      searchLoading,
+      searchError,
+      sidebarOpen,
+      scrolled,
+      presenceText,
+      presenceState,
+      installVisible,
+      handleInstallClick,
+      current,
+      loadingTrack,
+      isPlaying,
+      currentTime,
+      duration,
+      bufferedPct,
+      activeDownloads,
+      registerList,
+      playFromList,
+      startTrack,
+      startRadio,
+      togglePlay,
+      nextTrack,
+      prevTrack,
+      seekToRatio,
+      commitSeek,
+      seekToTime,
+      setVolume,
+      toggleMute,
+      toggleShuffle,
+      toggleRepeat,
+      toggleLike,
+      dislikeTrack,
+      downloadTrack,
+      removeDownload,
+      createPlaylist,
+      addTrackToPlaylist,
+      removeTrackFromPlaylist,
+      deletePlaylist,
+      resetTaste,
+      lyricsOpen,
+      openLyrics,
+      lyricsMeta,
+      lyricsData,
+      lyricsLines,
+      lyricsTimings,
+      activeLyricIndex,
+      activeWordIndex,
+      lyricOffset,
+      shiftLyricOffset,
+      popover,
+      openTrackMenu,
+      closePopover,
+      modal,
+      toasts,
+      toast,
+      jamState,
+      createJam,
+      joinJam,
+      leaveJamLocal,
+      syncJamAudioGesture,
+      copyText,
+    ],
+  );
+
+  return <TarangContext.Provider value={value}>{children}</TarangContext.Provider>;
+}
