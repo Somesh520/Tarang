@@ -1,8 +1,10 @@
-const CACHE_NAME = "tarang-shell-v16";
+const CACHE_NAME = "tarang-shell-v17";
 const AUDIO_CACHE = "tarang-audio-v1";
 const APP_SHELL = [
   "/",
   "/manifest.webmanifest",
+  "/favicon.ico",
+  "/icons/favicon.png",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
   "/icons/apple-touch-icon.png",
