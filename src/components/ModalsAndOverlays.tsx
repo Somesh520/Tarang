@@ -383,7 +383,7 @@ export function ModalsAndOverlays() {
                           value={jamCodeInput}
                           onChange={(e) => setJamCodeInput(e.target.value.toUpperCase())}
                           onKeyDown={async (e) => {
-                            if (e.key === "Enter" && jamCodeInput.trim()) {
+                            if (e.key === "Enter" && jamCodeInput.trim() && jamBusy === null) {
                               setJamBusy("join");
                               try {
                                 await joinJam(jamCodeInput, jamNameInput);

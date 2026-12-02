@@ -8,7 +8,7 @@
 
 import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { extname, join, normalize } from "node:path";
+import { extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HOME_SHELVES, relatedTracks, searchTracks, type Track } from "./youtube.ts";
 import {
@@ -74,6 +74,23 @@ async function fileResponse(path: string, cacheSeconds = 0): Promise<Response> {
 
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 const PRESENCE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function sanitizeTrack(raw: unknown): Track | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Partial<Track>;
+  if (typeof candidate.id !== "string" || !VIDEO_ID.test(candidate.id)) return null;
+  return {
+    id: candidate.id,
+    title: typeof candidate.title === "string" && candidate.title.trim() ? candidate.title : "Unknown title",
+    artist: typeof candidate.artist === "string" && candidate.artist.trim() ? candidate.artist : "Unknown artist",
+    duration: Number.isFinite(Number(candidate.duration)) && Number(candidate.duration) > 0 ? Number(candidate.duration) : 0,
+    thumbnail:
+      typeof candidate.thumbnail === "string" && candidate.thumbnail.trim()
+        ? candidate.thumbnail
+        : `https://i.ytimg.com/vi/${candidate.id}/hqdefault.jpg`,
+    ...(typeof candidate.views === "string" ? { views: candidate.views } : {}),
+  };
+}
 
 function activeVisitorCount(now = Date.now()): number {
   for (const [id, lastSeen] of presenceClients) {
@@ -243,7 +260,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       const clientId = typeof body.clientId === "string" ? body.clientId.trim() : "";
       if (!clientId) return fail("BAD_CLIENT", "clientId is required.");
       const room = createJamRoom(clientId, body.name, {
-        track: body.track ?? null,
+        track: sanitizeTrack(body.track),
         playing: Boolean(body.playing),
         position: Number(body.position) || 0,
       });
@@ -280,7 +297,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       const code = normalizeJamCode(body.code);
       if (!clientId || code.length < 4) return fail("BAD_JAM", "Valid code and clientId are required.");
       const room = updateJamRoom(code, clientId, {
-        track: body.track !== undefined ? body.track : undefined,
+        track: body.track !== undefined ? sanitizeTrack(body.track) : undefined,
         playing: typeof body.playing === "boolean" ? body.playing : undefined,
         position: typeof body.position === "number" ? body.position : undefined,
         name: typeof body.name === "string" ? body.name : undefined,
@@ -330,18 +347,28 @@ export async function handleRequest(req: Request): Promise<Response> {
     if (path.startsWith("/api/")) return fail("NOT_FOUND", "Unknown endpoint.", 404);
 
     // static files, confined to public/
-    const relative = normalize(decodeURIComponent(path === "/" ? "/index.html" : path)).replace(/^(\.\.[/\\])+/, "");
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(path === "/" ? "/index.html" : path);
+    } catch {
+      return new Response("Bad Request", { status: 400 });
+    }
+    const relative = normalize(decodedPath).replace(/^(\.\.[/\\])+/, "");
     const target = join(PUBLIC_DIR, relative);
-    if (!target.startsWith(PUBLIC_DIR)) return new Response("Forbidden", { status: 403 });
+    if (target !== PUBLIC_DIR && !target.startsWith(PUBLIC_DIR + sep)) {
+      return new Response("Forbidden", { status: 403 });
+    }
     try {
       if (statSync(target).isFile()) {
         return await fileResponse(target, path.startsWith("/vendor") ? 86400 : 0);
       }
     } catch {
-      /* not a file: fall through to the app shell */
+      /* not a file: fall through to the app shell if present */
     }
 
-    return await fileResponse(join(PUBLIC_DIR, "index.html"));
+    const indexFile = join(PUBLIC_DIR, "index.html");
+    if (existsSync(indexFile)) return await fileResponse(indexFile);
+    return new Response("Not found", { status: 404 });
   } catch (err) {
     if (err instanceof ResolveError) {
       console.error("[api]", path, err.code, err.detail || err.message);

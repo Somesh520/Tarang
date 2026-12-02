@@ -164,6 +164,7 @@ export const taste = {
   profile() {
     ensureLoaded();
     const artists = new Map<string, number>();
+    const artistNames = new Map<string, string>();
     const terms = new Map<string, number>();
     const scripts = new Map<string, number>();
     const recent = new Map<string, number>();
@@ -186,14 +187,20 @@ export const taste = {
       if (event.type === "skip") skips += 1;
       if (event.type === "like") likes += 1;
 
-      add(artists, event.artist, weight);
+      const artistKey = event.artist.trim().toLowerCase();
+      if (artistKey) {
+        add(artists, artistKey, weight);
+        if (!artistNames.has(artistKey)) artistNames.set(artistKey, event.artist.trim());
+      }
       recent.set(event.id, Math.max(recent.get(event.id) || 0, event.ts));
 
       for (const token of tokenize(event.title)) add(terms, token, weight * 0.8);
       add(scripts, detectScript(event.title), weight * 0.6);
     }
 
-    const sortedArtists = [...artists.entries()].sort((a, b) => b[1] - a[1]);
+    const sortedArtists: [string, number][] = [...artists.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([key, score]) => [artistNames.get(key) || key, score]);
     const sortedTerms = [...terms.entries()].sort((a, b) => b[1] - a[1]);
 
     return {
@@ -236,8 +243,11 @@ export const taste = {
     return db.events.some((event) => event.type === "play" || event.type === "like");
   },
 
-  rank(candidates: Track[], options: { excludeIds?: string[]; seed?: Track | null; limit?: number } = {}): Track[] {
-    const { excludeIds = [], seed = null, limit = 40 } = options;
+  rank(
+    candidates: Track[],
+    options: { excludeIds?: string[]; seed?: Track | null; limit?: number; maxPerArtist?: number } = {},
+  ): Track[] {
+    const { excludeIds = [], seed = null, limit = 40, maxPerArtist = 2 } = options;
     const profile = this.profile();
     const excluded = new Set(excludeIds);
 
@@ -255,7 +265,7 @@ export const taste = {
       if (!track || !track.id || excluded.has(track.id)) continue;
       if (profile.disliked[track.id]) continue;
 
-      const artistScore = (profile.artists.get(track.artist) || 0) / maxArtist;
+      const artistScore = (profile.artists.get(track.artist.trim().toLowerCase()) || 0) / maxArtist;
       const script = detectScript(track.title);
       const scriptScore = (profile.scripts.get(script) || 0) / maxScript;
 
@@ -302,7 +312,7 @@ export const taste = {
     for (const row of scored) {
       const key = row.track.artist.toLowerCase();
       const count = perArtist.get(key) || 0;
-      if (count >= 2 && result.length < limit) continue;
+      if (count >= maxPerArtist && result.length < limit) continue;
       perArtist.set(key, count + 1);
       result.push({ ...row.track, _score: Number(row.score.toFixed(4)) });
       if (result.length >= limit) break;

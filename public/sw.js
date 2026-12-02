@@ -53,9 +53,19 @@ self.addEventListener("fetch", (event) => {
         if (range) {
           const blob = await cached.blob();
           const match = range.match(/bytes=(\d+)-(\d*)/);
-          if (match) {
+          if (match && blob.size > 0) {
             const start = parseInt(match[1], 10);
-            const end = match[2] ? parseInt(match[2], 10) : blob.size - 1;
+            const requestedEnd = match[2] ? parseInt(match[2], 10) : blob.size - 1;
+            const end = Math.min(blob.size - 1, requestedEnd);
+            if (start >= blob.size || start > end) {
+              return new Response(null, {
+                status: 416,
+                statusText: "Range Not Satisfiable",
+                headers: {
+                  "Content-Range": `bytes */${blob.size}`,
+                },
+              });
+            }
             const chunk = blob.slice(start, end + 1);
             return new Response(chunk, {
               status: 206,

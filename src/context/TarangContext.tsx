@@ -260,6 +260,9 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchQueryRef = useRef("");
   const loadedLyricsIdRef = useRef<string | null>(null);
+  const loadedLyricsFoundRef = useRef(false);
+  const consecutiveErrorsRef = useRef(0);
+  const activeDownloadsRef = useRef<Set<string>>(new Set());
   const lyricOffsetRef = useRef(0);
   const lyricsLinesRef = useRef<LyricLine[]>([]);
   const lyricsTimingsRef = useRef<LyricWordTiming[][]>([]);
@@ -302,8 +305,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const toast = useCallback((message: string, kind: ToastItem["kind"] = "", persist = false) => {
-    const id = createUuid();
+  const showToastWithId = useCallback((id: string, message: string, kind: ToastItem["kind"] = "", persist = false) => {
     setToasts((prev) => [...prev, { id, message, kind }]);
     const dismiss = () => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -314,10 +316,15 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     return dismiss;
   }, []);
 
-  const updateToastText = useCallback((idPrefixMatch: string, newText: string) => {
-    setToasts((prev) =>
-      prev.map((t) => (t.kind === "downloading" && t.message.includes(idPrefixMatch) ? { ...t, message: newText } : t)),
-    );
+  const toast = useCallback(
+    (message: string, kind: ToastItem["kind"] = "", persist = false) => {
+      return showToastWithId(createUuid(), message, kind, persist);
+    },
+    [showToastWithId],
+  );
+
+  const updateToastById = useCallback((id: string, newText: string) => {
+    setToasts((prev) => prev.map((t) => (t.id === id ? { ...t, message: newText } : t)));
   }, []);
 
   const syncJamSnapshot = useCallback(() => {
@@ -542,16 +549,36 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const clearJamConnection = useCallback(() => {
+    const j = jamRef.current;
+    if (j.eventSource) {
+      j.eventSource.close();
+      j.eventSource = null;
+    }
+    if (j.driftTimer) {
+      clearInterval(j.driftTimer);
+      j.driftTimer = null;
+    }
+    if (j.pollTimer) {
+      clearInterval(j.pollTimer);
+      j.pollTimer = null;
+    }
+    if (j.seekTimer) {
+      clearTimeout(j.seekTimer);
+      j.seekTimer = null;
+    }
+    if (j.remoteTimer) {
+      clearTimeout(j.remoteTimer);
+      j.remoteTimer = null;
+    }
+    j.applyingRemote = false;
+  }, []);
+
   const leaveJamLocal = useCallback(
     (notifyServer = true) => {
       const j = jamRef.current;
       const prevCode = j.code;
-      if (j.eventSource) {
-        j.eventSource.close();
-        j.eventSource = null;
-      }
-      if (j.driftTimer) clearInterval(j.driftTimer);
-      if (j.pollTimer) clearInterval(j.pollTimer);
+      clearJamConnection();
       if (audioRef.current && audioRef.current.playbackRate !== 1) {
         audioRef.current.playbackRate = 1;
       }
@@ -571,7 +598,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         apiPost("/api/jam/leave", { code: prevCode, clientId: j.clientId }).catch(() => {});
       }
     },
-    [saveJamSession, syncJamSnapshot],
+    [clearJamConnection, saveJamSession, syncJamSnapshot],
   );
 
   const broadcastJamUpdate = useCallback(
@@ -636,10 +663,11 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         lyricsTimingsRef.current = [];
         return;
       }
-      if (loadedLyricsIdRef.current === track.id && lyricsLinesRef.current.length > 0) {
+      if (loadedLyricsIdRef.current === track.id && loadedLyricsFoundRef.current) {
         return;
       }
       loadedLyricsIdRef.current = track.id;
+      loadedLyricsFoundRef.current = false;
       const savedOffset = Number(storeRef.current.lyricOffsets?.[track.id]) || 0;
       lyricOffsetRef.current = savedOffset;
       setLyricOffsetState(savedOffset);
@@ -669,6 +697,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           setLyricsMeta(`${track.artist} · lyrics not found`);
           return;
         }
+        loadedLyricsFoundRef.current = true;
         const source = data.source || "LRCLIB";
         if (data.synced && data.lines.length) {
           const timings = data.lines.map((line, i) => computeWordTimings(line, data.lines[i + 1]?.t));
@@ -857,12 +886,21 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (watchdogRef.current) clearTimeout(watchdogRef.current);
-      watchdogRef.current = setTimeout(() => {
-        if (currentRef.current?.id !== cleanTrack.id || !loadingRef.current || !audio.paused) return;
-        if (j.active && j.hostId !== j.clientId) return;
-        toast("This track isn't loading. Skipping.", "err");
-        void nextTrackRef.current(true, true);
-      }, 40_000);
+      if (!(jamOpts?.fromJam && jamOpts.jamPlaying === false)) {
+        watchdogRef.current = setTimeout(() => {
+          if (currentRef.current?.id !== cleanTrack.id || !loadingRef.current || audio.readyState >= 3) return;
+          if (j.active && j.hostId !== j.clientId) return;
+          consecutiveErrorsRef.current += 1;
+          const maxSkips = activeListRef.current ? Math.min(activeListRef.current.tracks.length, 5) : 3;
+          if (consecutiveErrorsRef.current >= maxSkips) {
+            setLoadingTrack(false);
+            toast("This track isn't loading.", "err");
+            return;
+          }
+          toast("This track isn't loading. Skipping.", "err");
+          void nextTrackRef.current(true, true);
+        }, 40_000);
+      }
 
       j.switchingTrack = true;
       if (jamOpts?.fromJam) {
@@ -912,6 +950,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       const seed = currentRef.current;
       const audio = audioRef.current;
       if (!seed || !audio || advancingRef.current) return;
+      if (!auto) consecutiveErrorsRef.current = 0;
 
       if (storeRef.current.repeat === "one" && auto && !skipRepeat) {
         audio.currentTime = 0;
@@ -939,7 +978,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           activeList.index = nextIndex;
           await startTrack(list[nextIndex]);
           return;
-        } else if (nextIndex >= list.length && auto) {
+        } else if (nextIndex >= list.length && auto && !skipRepeat) {
           activeList.index = 0;
           await startTrack(list[0]);
           return;
@@ -1000,6 +1039,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const playFromList = useCallback(
     (list: Track[], index: number, listKey: string | null = null) => {
       if (!list || !list.length) return;
+      consecutiveErrorsRef.current = 0;
       const i = Math.max(0, Math.min(index, list.length - 1));
       activeListRef.current = { key: listKey, tracks: [...list], index: i };
       void startTrack(list[i]);
@@ -1010,6 +1050,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const startRadio = useCallback(
     async (seed: Track) => {
       if (!seed) return;
+      consecutiveErrorsRef.current = 0;
       setPopover({ open: false, track: null, rect: null, playlistId: null });
       toast(`Radio · ${seed.artist}`, "ok");
       activeListRef.current = null;
@@ -1029,6 +1070,10 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     if (!audio || !currentRef.current) return;
     const j = jamRef.current;
     if (audio.paused) {
+      if (audio.error) {
+        void startTrack(currentRef.current);
+        return;
+      }
       audio.play().catch(() => {});
       if (j.active) {
         j.cueTrackId = null;
@@ -1041,7 +1086,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         void broadcastJamUpdate("pause", { playing: false, position: audio.currentTime || 0 });
       }
     }
-  }, [broadcastJamUpdate]);
+  }, [broadcastJamUpdate, startTrack]);
 
   const seekToRatio = useCallback((ratio: number) => {
     const audio = audioRef.current;
@@ -1155,12 +1200,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const connectJamSSE = useCallback(
     (code: string) => {
       const j = jamRef.current;
-      if (j.eventSource) {
-        j.eventSource.close();
-        j.eventSource = null;
-      }
-      if (j.driftTimer) clearInterval(j.driftTimer);
-      if (j.pollTimer) clearInterval(j.pollTimer);
+      clearJamConnection();
 
       const params = new URLSearchParams({
         code,
@@ -1200,7 +1240,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         }
       }, 8_000);
     },
-    [applyJamState, leaveJamLocal, syncJamPlayback],
+    [applyJamState, clearJamConnection, leaveJamLocal, syncJamPlayback],
   );
 
   const createJam = useCallback(
@@ -1358,6 +1398,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
 
     const onPlaying = () => {
       if (watchdogRef.current) clearTimeout(watchdogRef.current);
+      consecutiveErrorsRef.current = 0;
       setLoadingTrack(false);
       setIsPlaying(true);
       const j = jamRef.current;
@@ -1392,6 +1433,12 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         toast("Couldn't stream Jam track on this device.", "err");
         return;
       }
+      consecutiveErrorsRef.current += 1;
+      const maxSkips = activeListRef.current ? Math.min(activeListRef.current.tracks.length, 5) : 3;
+      if (consecutiveErrorsRef.current >= maxSkips) {
+        toast("Couldn't play this track.", "err");
+        return;
+      }
       toast("Couldn't play this track. Skipping.", "err");
       void nextTrackRef.current(true, true);
     };
@@ -1406,6 +1453,8 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     audio.addEventListener("error", onError);
 
     return () => {
+      if (watchdogRef.current) clearTimeout(watchdogRef.current);
+      clearJamConnection();
       audio.pause();
       audio.src = "";
       audio.removeEventListener("loadedmetadata", onLoadedMetadata);
@@ -1417,7 +1466,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       audio.removeEventListener("ended", onEnded);
       audio.removeEventListener("error", onError);
     };
-  }, [applyRemoteSeek, broadcastJamUpdate, expectedJamPos, syncJamPlayback, syncJamSnapshot, toast]);
+  }, [applyRemoteSeek, broadcastJamUpdate, clearJamConnection, expectedJamPos, syncJamPlayback, syncJamSnapshot, toast]);
 
   // Update MediaSession metadata when track changes
   useEffect(() => {
@@ -1599,17 +1648,19 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         toast(`Already downloaded “${track.title}”`);
         return;
       }
-      if (activeDownloads.has(track.id)) {
-        toast(`Downloading “${track.title}”…`, "downloading", true);
+      if (activeDownloadsRef.current.has(track.id)) {
+        toast(`Already downloading “${track.title}”…`);
         return;
       }
 
-      setActiveDownloads((prev) => new Set(prev).add(track.id));
-      const dismiss = toast(`Downloading “${track.title}”… (0%)`, "downloading", true);
+      activeDownloadsRef.current.add(track.id);
+      setActiveDownloads(new Set(activeDownloadsRef.current));
+      const toastId = createUuid();
+      const dismiss = showToastWithId(toastId, `Downloading “${track.title}”… (0%)`, "downloading", true);
 
       try {
         const { blob, mime } = await fetchTrackAudioBlob(track.id, (pct) => {
-          updateToastText(`Downloading “${track.title}”`, `Downloading “${track.title}”… (${pct}%)`);
+          updateToastById(toastId, `Downloading “${track.title}”… (${pct}%)`);
         });
         if (!blob || !blob.size) throw new Error("Empty audio received");
         await cacheAudioBlob(track.id, blob, mime);
@@ -1626,14 +1677,11 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         dismiss();
         toast(`Couldn't download: ${err?.message || "Network error"}`, "err");
       } finally {
-        setActiveDownloads((prev) => {
-          const next = new Set(prev);
-          next.delete(track.id);
-          return next;
-        });
+        activeDownloadsRef.current.delete(track.id);
+        setActiveDownloads(new Set(activeDownloadsRef.current));
       }
     },
-    [activeDownloads, toast, updateStore, updateToastText],
+    [showToastWithId, toast, updateStore, updateToastById],
   );
 
   const removeDownload = useCallback(

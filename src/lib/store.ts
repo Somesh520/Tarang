@@ -51,6 +51,12 @@ export function upgradeThumbnail(url: string | undefined): string {
   return value.replace(/\/(?:default|mqdefault|hqdefault|sddefault)\.(?:jpg|webp)$/, "/maxresdefault.jpg");
 }
 
+export function fallbackThumbnailOnError(img: HTMLImageElement): void {
+  if (img.src.includes("/maxresdefault.jpg")) {
+    img.src = img.src.replace("/maxresdefault.jpg", "/hqdefault.jpg");
+  }
+}
+
 export function fmtTime(seconds: number | undefined): string {
   if (!seconds || !Number.isFinite(seconds) || seconds < 0) return "0:00";
   const total = Math.floor(seconds);

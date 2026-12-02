@@ -281,7 +281,6 @@ function toResult(entry: any): LyricsResult {
     matchedTitle: entry.trackName || entry.name || undefined,
     matchedArtist: entry.artistName || undefined,
     matchedDuration: Number(entry.duration) || undefined,
-    source: "LRCLIB",
   };
 }
 

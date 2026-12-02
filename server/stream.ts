@@ -34,10 +34,14 @@ export async function streamAudio(req: Request, videoId: string, quality: Qualit
     if (upstream.status === 403 || upstream.status === 410) {
       // Signed URL died earlier than advertised — drop it and re-resolve once.
       invalidate(videoId, quality);
-      if (attempt === 0) continue;
+      if (attempt === 0) {
+        await upstream.body?.cancel().catch(() => {});
+        continue;
+      }
     }
 
     if (!upstream.ok && upstream.status !== 206) {
+      await upstream.body?.cancel().catch(() => {});
       invalidate(videoId, quality);
       return new Response(
         JSON.stringify({

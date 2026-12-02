@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef } from "react";
 import { useTarang } from "@/context/TarangContext";
-import { fmtTime } from "@/lib/store";
+import { fallbackThumbnailOnError, fmtTime } from "@/lib/store";
 import {
   CheckIcon,
   CloseIcon,
@@ -92,7 +92,13 @@ export function LyricsStage() {
       <div className="stage-inner">
         <div className="stage-left">
           <div className="stage-artwork">
-            <img className="stage-cover" id="lyCover" src={current?.thumbnail || ""} alt="" />
+            <img
+              className="stage-cover"
+              id="lyCover"
+              src={current?.thumbnail || ""}
+              alt=""
+              onError={(e) => fallbackThumbnailOnError(e.currentTarget)}
+            />
           </div>
           <div className="stage-meta">
             <h3 id="lyTitle">{current?.title || "Lyrics"}</h3>
@@ -110,11 +116,9 @@ export function LyricsStage() {
               aria-label="Seek"
               value={Math.round(pct * 10)}
               style={{ "--pct": `${pct}%` } as React.CSSProperties}
-              onChange={(e) => {
-                seekToRatio(Number(e.target.value) / 1000);
-                commitSeek();
-              }}
-              onInput={(e) => seekToRatio(Number((e.target as HTMLInputElement).value) / 1000)}
+              onChange={(e) => seekToRatio(Number(e.target.value) / 1000)}
+              onPointerUp={commitSeek}
+              onKeyUp={commitSeek}
             />
             <div className="stage-times">
               <span id="stageCur">{fmtTime(currentTime)}</span>

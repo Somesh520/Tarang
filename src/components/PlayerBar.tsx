@@ -2,7 +2,7 @@
 
 import React from "react";
 import { useTarang } from "@/context/TarangContext";
-import { fmtTime } from "@/lib/store";
+import { fallbackThumbnailOnError, fmtTime } from "@/lib/store";
 import {
   DownloadIcon,
   HeartIcon,
@@ -66,7 +66,11 @@ export function PlayerBar() {
         }}
       >
         <div className="cover" id="pCover">
-          {current?.thumbnail ? <img src={current.thumbnail} alt="" /> : <MusicNoteIcon />}
+          {current?.thumbnail ? (
+            <img src={current.thumbnail} alt="" onError={(e) => fallbackThumbnailOnError(e.currentTarget)} />
+          ) : (
+            <MusicNoteIcon />
+          )}
         </div>
         <div className="meta">
           <div className="t" id="pTitle" title={current?.title || ""}>
@@ -166,11 +170,9 @@ export function PlayerBar() {
               aria-label="Seek"
               value={Math.round(pct * 10)}
               style={{ "--pct": `${pct}%` } as React.CSSProperties}
-              onChange={(e) => {
-                seekToRatio(Number(e.target.value) / 1000);
-                commitSeek();
-              }}
-              onInput={(e) => seekToRatio(Number((e.target as HTMLInputElement).value) / 1000)}
+              onChange={(e) => seekToRatio(Number(e.target.value) / 1000)}
+              onPointerUp={commitSeek}
+              onKeyUp={commitSeek}
             />
             <div className="range-buffer" id="seekBuffer" style={{ width: `${bufferedPct}%` }} />
           </div>

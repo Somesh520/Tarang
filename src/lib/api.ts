@@ -28,6 +28,35 @@ export async function apiPost<T = any>(path: string, payload: unknown): Promise<
   return data as T;
 }
 
+async function fetchAudioRange(streamUrl: string, start: number, end: number): Promise<{
+  status: number;
+  contentType: string | null;
+  contentRange: string | null;
+  buf: ArrayBuffer;
+}> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 20_000);
+  try {
+    const res = await fetch(streamUrl, {
+      headers: { Range: `bytes=${start}-${end}` },
+      signal: controller.signal,
+    });
+    if (!res.ok && res.status !== 206) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Audio fetch failed (${res.status})`);
+    }
+    const buf = await res.arrayBuffer();
+    return {
+      status: res.status,
+      contentType: res.headers.get("content-type"),
+      contentRange: res.headers.get("content-range"),
+      buf,
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 export async function fetchTrackAudioBlob(
   id: string,
   onProgress?: (pct: number) => void,
@@ -35,50 +64,26 @@ export async function fetchTrackAudioBlob(
   const streamUrl = `/api/stream?id=${encodeURIComponent(id)}`;
   const chunkSize = 1024 * 1024; // 1MB chunks bypass YouTube throttling
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 20_000);
-
-  const first = await fetch(streamUrl, {
-    headers: { Range: `bytes=0-${chunkSize - 1}` },
-    signal: controller.signal,
-  });
-  clearTimeout(timeoutId);
-
-  if (!first.ok && first.status !== 206) {
-    throw new Error(`Audio fetch failed (${first.status})`);
-  }
-
-  const mime = first.headers.get("content-type") || "audio/webm; codecs=opus";
-  const cr = first.headers.get("content-range");
+  const first = await fetchAudioRange(streamUrl, 0, chunkSize - 1);
+  const mime = first.contentType || "audio/webm; codecs=opus";
+  const cr = first.contentRange;
   const total = cr ? parseInt(cr.split("/")[1], 10) : 0;
 
-  const firstBuf = await first.arrayBuffer();
-  if (!total || total <= firstBuf.byteLength) {
+  if (!total || total <= first.buf.byteLength) {
     onProgress?.(100);
-    return { blob: new Blob([firstBuf], { type: mime }), mime };
+    return { blob: new Blob([first.buf], { type: mime }), mime };
   }
 
-  const chunks: ArrayBuffer[] = [firstBuf];
-  let offset = firstBuf.byteLength;
+  const chunks: ArrayBuffer[] = [first.buf];
+  let offset = first.buf.byteLength;
   onProgress?.(Math.min(99, Math.round((offset / total) * 100)));
 
   while (offset < total) {
     const end = Math.min(offset + chunkSize - 1, total - 1);
-    const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), 20_000);
-    const res = await fetch(streamUrl, {
-      headers: { Range: `bytes=${offset}-${end}` },
-      signal: ctrl.signal,
-    });
-    clearTimeout(tid);
-
-    if (!res.ok && res.status !== 206) {
-      throw new Error(`Chunk fetch failed at ${offset} (${res.status})`);
-    }
-    const buf = await res.arrayBuffer();
-    if (!buf.byteLength) break;
-    chunks.push(buf);
-    offset += buf.byteLength;
+    const next = await fetchAudioRange(streamUrl, offset, end);
+    if (!next.buf.byteLength) break;
+    chunks.push(next.buf);
+    offset += next.buf.byteLength;
     onProgress?.(Math.min(99, Math.round((offset / total) * 100)));
   }
 

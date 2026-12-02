@@ -273,6 +273,7 @@ function HomeView() {
   const [shelves, setShelves] = useState<ShelfData[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [greeting, setGreeting] = useState("Welcome");
   const [warmInfo, setWarmInfo] = useState<{ warm: boolean; plays: number; seeds: string[] }>({
     warm: false,
     plays: 0,
@@ -280,6 +281,8 @@ function HomeView() {
   });
 
   useEffect(() => {
+    const hour = new Date().getHours();
+    setGreeting(hour < 5 ? "Still up" : hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening");
     let cancelled = false;
     const profile = taste.profile();
     const warm = profile.plays >= 3 || profile.likes >= 1;
@@ -353,7 +356,7 @@ function HomeView() {
           }
           artistPools.forEach((tracks: Track[], i: number) => {
             if (!tracks.length || !seeds[i]) return;
-            const ranked = taste.rank(tracks, { limit: 14 });
+            const ranked = taste.rank(tracks, { limit: 14, maxPerArtist: 14 });
             if (ranked.length < 3) return;
             nextShelves.push({
               key: `artist-${i}`,
@@ -429,9 +432,6 @@ function HomeView() {
       cancelled = true;
     };
   }, [registerList]);
-
-  const hour = new Date().getHours();
-  const greeting = hour < 5 ? "Still up" : hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
 
   return (
     <>
@@ -721,6 +721,12 @@ function LibraryView() {
                 tabIndex={0}
                 role="button"
                 onClick={() => setView("playlist", { id: pl.id })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setView("playlist", { id: pl.id });
+                  }
+                }}
               >
                 <div className="cover-wrap" style={{ background: "linear-gradient(150deg,#232830,#12151a)" }}>
                   <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", color: "#8b9099" }}>

@@ -180,7 +180,8 @@ function dedupe(tracks: Track[]): Track[] {
 
   for (const track of tracks) {
     if (seenIds.has(track.id)) continue;
-    const key = `${track.title.toLowerCase().replace(/[^a-z0-9]+/g, " ").slice(0, 60)}|${track.artist.toLowerCase()}`;
+    const normTitle = track.title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().slice(0, 60);
+    const key = `${normTitle || track.id}|${track.artist.toLowerCase().trim()}`;
     if (seenKeys.has(key)) continue;
     seenIds.add(track.id);
     seenKeys.add(key);
@@ -225,7 +226,10 @@ async function relatedCatalogueSearch(query: string): Promise<Track[]> {
   const pending = relatedSearchInflight.get(normalized);
   if (pending) return pending;
 
-  const task = musicSearch(query, 32);
+  const task = musicSearch(query, 32).then((tracks) => {
+    if (tracks.length) searchCache.set(cacheKey, tracks, SEARCH_TTL);
+    return tracks;
+  });
   relatedSearchInflight.set(normalized, task);
   try {
     return await task;

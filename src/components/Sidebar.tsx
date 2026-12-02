@@ -2,6 +2,7 @@
 
 import React from "react";
 import { useTarang } from "@/context/TarangContext";
+import { fallbackThumbnailOnError } from "@/lib/store";
 import { BrandIcon, DownloadIcon, HomeIcon, JamIcon, LibraryIcon, PlusIcon, SearchIcon } from "./Icons";
 
 export function Sidebar() {
@@ -88,7 +89,15 @@ export function Sidebar() {
               title={pl.name}
               onClick={() => setView("playlist", { id: pl.id })}
             >
-              <span className="art">{pl.tracks.length ? <img src={pl.tracks[0].thumbnail} alt="" /> : null}</span>
+              <span className="art">
+                {pl.tracks.length ? (
+                  <img
+                    src={pl.tracks[0].thumbnail}
+                    alt=""
+                    onError={(e) => fallbackThumbnailOnError(e.currentTarget)}
+                  />
+                ) : null}
+              </span>
               <span>{pl.name}</span>
             </button>
           ))

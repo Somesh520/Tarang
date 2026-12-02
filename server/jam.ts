@@ -243,7 +243,11 @@ export function updateJamRoom(
   let nextPos = room.position + currentElapsed;
 
   if (patch.track !== undefined) {
-    room.track = patch.track && patch.track.id ? patch.track : null;
+    const nextTrack = patch.track && patch.track.id ? patch.track : null;
+    if (nextTrack?.id !== room.track?.id && patch.position === undefined) {
+      nextPos = 0;
+    }
+    room.track = nextTrack;
   }
   if (typeof patch.position === "number" && Number.isFinite(patch.position) && patch.position >= 0) {
     nextPos = patch.position;
@@ -305,13 +309,17 @@ export function subscribeJamEvents(codeRaw: string, clientId: string, name?: str
   if (clientId) {
     const existing = room.members.get(clientId);
     if (!existing) {
+      const cleanName = sanitizeName(name, `Listener ${room.members.size + 1}`);
       room.members.set(clientId, {
         id: clientId,
-        name: sanitizeName(name, `Listener ${room.members.size + 1}`),
+        name: cleanName,
         joinedAt: now,
         lastSeen: now,
       });
       room.version += 1;
+      room.lastActor = cleanName;
+      room.lastActorId = clientId;
+      room.lastAction = "join";
       broadcast(room);
     } else {
       existing.lastSeen = now;
