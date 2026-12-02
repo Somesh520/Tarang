@@ -663,7 +663,8 @@ button.tag:hover{border-color:rgba(217,255,75,.45);color:var(--accent)}
   color:#fff;font-size:22px;font-weight:650;letter-spacing:-.02em;
   transform:translateX(2px);
 }
-.ly-w{display:inline-block;transition:color .14s ease,text-shadow .2s ease,transform .2s ease,opacity .14s ease}
+.ly-w{display:inline-block;margin-right:.28em;transition:color .14s ease,text-shadow .2s ease,transform .2s ease,opacity .14s ease}
+.ly-w:last-child{margin-right:0}
 .ly-line.active .ly-w{color:rgba(255,255,255,.42)}
 .ly-line.active .ly-w.on{color:var(--accent);opacity:.8;text-shadow:0 0 14px rgba(217,255,75,.28)}
 .ly-line.active .ly-w.now{color:#fff;opacity:1;transform:translateY(-1px);text-shadow:0 0 22px rgba(217,255,75,.6),0 0 6px rgba(255,255,255,.5)}

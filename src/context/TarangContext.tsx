@@ -375,9 +375,12 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   // Register Service Worker & PWA install prompt
   useEffect(() => {
     if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch((err) => {
-        console.error("[pwa] Service worker registration failed:", err);
-      });
+      navigator.serviceWorker
+        .register("/sw.js", { scope: "/" })
+        .then((reg) => reg.update().catch(() => {}))
+        .catch((err) => {
+          console.error("[pwa] Service worker registration failed:", err);
+        });
     }
     const onBeforeInstall = (e: Event) => {
       e.preventDefault();

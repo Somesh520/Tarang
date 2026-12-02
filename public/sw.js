@@ -1,4 +1,4 @@
-const CACHE_NAME = "tarang-shell-v15";
+const CACHE_NAME = "tarang-shell-v16";
 const AUDIO_CACHE = "tarang-audio-v1";
 const APP_SHELL = [
   "/",
@@ -81,7 +81,7 @@ self.addEventListener("fetch", (event) => {
     event.respondWith((async () => {
       let response;
       try {
-        response = await fetch(request);
+        response = await fetch(request, { cache: "no-cache" });
       } catch {
         return (await caches.match("/")) || Response.error();
       }

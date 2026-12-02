@@ -227,20 +227,18 @@ export function LyricsStage() {
                     onClick={() => seekToTime(line.t)}
                   >
                     {(lyricsTimings[i] || []).map((word, wi) => (
-                      <React.Fragment key={wi}>
-                        {wi > 0 ? " " : ""}
-                        <span
-                          className={`ly-w${
-                            i === activeLyricIndex && wi < activeWordIndex
-                              ? " on"
-                              : i === activeLyricIndex && wi === activeWordIndex
-                                ? " now"
-                                : ""
-                          }`}
-                        >
-                          {word.text}
-                        </span>
-                      </React.Fragment>
+                      <span
+                        key={wi}
+                        className={`ly-w${
+                          i === activeLyricIndex && wi < activeWordIndex
+                            ? " on"
+                            : i === activeLyricIndex && wi === activeWordIndex
+                              ? " now"
+                              : ""
+                        }`}
+                      >
+                        {word.text}
+                      </span>
                     ))}
                   </button>
                 ))}
