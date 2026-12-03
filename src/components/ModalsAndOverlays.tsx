@@ -46,7 +46,7 @@ export function ModalsAndOverlays() {
   useEffect(() => {
     if (modal.type === "new-playlist") setPlName("");
     if (modal.type === "jam") {
-      setJamCodeInput("");
+      setJamCodeInput(modal.prefillCode || "");
       setJamNameInput(jamState.name || "");
       setJamBusy(null);
     }
@@ -273,11 +273,13 @@ export function ModalsAndOverlays() {
           {modal.type === "install-help" && (
             <>
               <h3>Install Tarang</h3>
-              <p>App ko Home Screen par add karo:</p>
+              <p>Add Tarang to your Home Screen or Desktop for instant app-like access:</p>
               <ol className="install-steps">
-                <li>Browser menu (⋮) ya Share button kholo.</li>
                 <li>
-                  <b>Install app</b> ya <b>Add to Home screen</b> choose karo.
+                  Open your browser menu (<b>⋮</b> in Chrome/Android) or tap the <b>Share</b> button (in Safari/iOS).
+                </li>
+                <li>
+                  Select <b>Install app</b> or <b>Add to Home Screen</b>.
                 </li>
               </ol>
               <div className="modal-actions">
@@ -368,11 +370,40 @@ export function ModalsAndOverlays() {
               ) : (
                 <>
                   <h3>Tarang Jam</h3>
-                  <p>Listen together in real time with a 6-character code. Works on phone, tablet, and desktop.</p>
+                  <p>
+                    {modal.prefillCode
+                      ? `Enter your listener name to join Jam ${modal.prefillCode}.`
+                      : "Listen together in real time with a 6-character code."}
+                  </p>
                   <div className="jam-modal-grid">
                     <div className="jam-box">
+                      <h4>Your listener name</h4>
+                      <p>Shown to the host and everyone else in the room.</p>
+                      <input
+                        autoFocus={!jamNameInput}
+                        maxLength={28}
+                        placeholder="Enter your name (e.g. Riya)"
+                        value={jamNameInput}
+                        onChange={(e) => setJamNameInput(e.target.value)}
+                        onKeyDown={async (e) => {
+                          if (e.key === "Enter" && jamNameInput.trim() && jamCodeInput.trim() && jamBusy === null) {
+                            setJamBusy("join");
+                            try {
+                              await joinJam(jamCodeInput, jamNameInput);
+                            } catch (err: any) {
+                              toast(err?.message || "Couldn't join Jam", "err");
+                            } finally {
+                              setJamBusy(null);
+                            }
+                          }
+                        }}
+                        style={{ marginBottom: 0 }}
+                      />
+                    </div>
+
+                    <div className="jam-box">
                       <h4>Join with a code</h4>
-                      <p>Enter your friend&apos;s Jam code to sync with their song.</p>
+                      <p>Enter a friend&apos;s Jam code to sync with their playback.</p>
                       <div className="jam-row">
                         <input
                           className="jam-code-input"
@@ -384,6 +415,10 @@ export function ModalsAndOverlays() {
                           onChange={(e) => setJamCodeInput(e.target.value.toUpperCase())}
                           onKeyDown={async (e) => {
                             if (e.key === "Enter" && jamCodeInput.trim()) {
+                              if (!jamNameInput.trim()) {
+                                toast("Please enter your listener name", "err");
+                                return;
+                              }
                               setJamBusy("join");
                               try {
                                 await joinJam(jamCodeInput, jamNameInput);
@@ -400,6 +435,10 @@ export function ModalsAndOverlays() {
                           type="button"
                           disabled={jamBusy !== null}
                           onClick={async () => {
+                            if (!jamNameInput.trim()) {
+                              toast("Please enter your listener name", "err");
+                              return;
+                            }
                             if (!jamCodeInput.trim()) {
                               toast("Enter a Jam code", "err");
                               return;
@@ -419,25 +458,24 @@ export function ModalsAndOverlays() {
                       </div>
                     </div>
 
-                    <div className="jam-box">
-                      <h4>Start a new Jam</h4>
-                      <p>
-                        {current
-                          ? `Currently playing “${current.title}” will sync right away.`
-                          : "Creates a live room code you can share with friends."}
-                      </p>
-                      <div className="jam-row">
-                        <input
-                          maxLength={24}
-                          placeholder="Your name (optional)"
-                          value={jamNameInput}
-                          onChange={(e) => setJamNameInput(e.target.value)}
-                        />
+                    {!modal.prefillCode && (
+                      <div className="jam-box">
+                        <h4>Start a new Jam</h4>
+                        <p>
+                          {current
+                            ? `Currently playing “${current.title}” will sync right away.`
+                            : "Creates a live room code you can share with friends."}
+                        </p>
                         <button
                           className="btn primary"
                           type="button"
+                          style={{ width: "100%" }}
                           disabled={jamBusy !== null}
                           onClick={async () => {
+                            if (!jamNameInput.trim()) {
+                              toast("Please enter your name first", "err");
+                              return;
+                            }
                             setJamBusy("start");
                             try {
                               await createJam(jamNameInput);
@@ -451,7 +489,7 @@ export function ModalsAndOverlays() {
                           {jamBusy === "start" ? "Starting…" : "Start Jam"}
                         </button>
                       </div>
-                    </div>
+                    )}
                   </div>
                   <div className="modal-actions" style={{ marginTop: 14 }}>
                     <button className="btn" type="button" onClick={closeModal}>

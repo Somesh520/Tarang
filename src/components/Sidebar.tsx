@@ -2,10 +2,10 @@
 
 import React from "react";
 import { useTarang } from "@/context/TarangContext";
-import { BrandIcon, DownloadIcon, HomeIcon, JamIcon, LibraryIcon, PlusIcon, SearchIcon } from "./Icons";
+import { AuthorIcon, BrandIcon, DownloadIcon, FeedbackIcon, HeartIcon, HomeIcon, JamIcon, LibraryIcon, PlusIcon, SearchIcon } from "./Icons";
 
 export function Sidebar() {
-  const { view, setView, store, sidebarOpen, setSidebarOpen, openNewPlaylistModal, openJamModal } = useTarang();
+  const { view, setView, store, sidebarOpen, setSidebarOpen, regionCode, regionName, openNewPlaylistModal, openJamModal } = useTarang();
 
   return (
     <aside className={`sidebar${sidebarOpen ? " open" : ""}`} id="sidebar">
@@ -21,7 +21,14 @@ export function Sidebar() {
         <span className="mark">
           <BrandIcon />
         </span>
-        <span>Tarang</span>
+        <span className="brand-word">
+          Tarang
+          {regionCode && (
+            <sup className="brand-region" title={`Region: ${regionName || regionCode}`}>
+              {regionCode}
+            </sup>
+          )}
+        </span>
       </a>
 
       <nav className="side-nav" aria-label="Main">
@@ -55,6 +62,19 @@ export function Sidebar() {
         >
           <JamIcon />
           <span>Jam</span>
+        </button>
+        <button className={`nav-item${view === "feedback" ? " active" : ""}`} type="button" onClick={() => setView("feedback")}>
+          <FeedbackIcon />
+          <span>Suggest / Bugs</span>
+        </button>
+        <button
+          className={`nav-item nav-item-support${view === "support" ? " active" : ""}`}
+          type="button"
+          onClick={() => setView("support")}
+        >
+          <HeartIcon filled />
+          <span>Support Server</span>
+          <span className="nav-support-pill">★</span>
         </button>
       </nav>
 
@@ -93,6 +113,13 @@ export function Sidebar() {
             </button>
           ))
         )}
+      </div>
+
+      <div className="side-foot">
+        <button className={`nav-item${view === "author" ? " active" : ""}`} type="button" onClick={() => setView("author")}>
+          <AuthorIcon />
+          <span>Author &amp; Legal</span>
+        </button>
       </div>
     </aside>
   );

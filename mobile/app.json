@@ -1,0 +1,39 @@
+{
+  "expo": {
+    "name": "Tarang",
+    "slug": "tarang",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "scheme": "tarang",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#07080A",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "dev.somesh.tarang"
+    },
+    "android": {
+      "package": "dev.somesh.tarang",
+      "adaptiveIcon": {
+        "backgroundColor": "#07080A",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      [
+        "expo-audio",
+        {
+          "microphonePermission": false,
+          "recordAudioAndroid": false,
+          "enableBackgroundPlayback": true
+        }
+      ]
+    ]
+  }
+}

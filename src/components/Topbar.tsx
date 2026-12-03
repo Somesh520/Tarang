@@ -10,9 +10,14 @@ export function Topbar() {
     setSearchQuery,
     runSearch,
     searchInputRef,
+    sidebarOpen,
     setSidebarOpen,
+    sidebarCollapsed,
+    setSidebarCollapsed,
     presenceText,
     presenceState,
+    regionCode,
+    regionName,
     jamState,
     openJamModal,
     installVisible,
@@ -42,10 +47,17 @@ export function Topbar() {
       <button
         className="icon-btn menu-btn"
         id="menuBtn"
-        aria-label="Menu"
+        type="button"
+        title="Toggle sidebar"
+        aria-label="Toggle sidebar"
+        aria-pressed={sidebarOpen || sidebarCollapsed}
         onClick={(e) => {
           e.stopPropagation();
-          setSidebarOpen((v) => !v);
+          if (window.innerWidth <= 900) {
+            setSidebarOpen((v) => !v);
+          } else {
+            setSidebarCollapsed((v) => !v);
+          }
         }}
       >
         <MenuIcon />
@@ -73,6 +85,15 @@ export function Topbar() {
       </label>
 
       <div className="top-right">
+        {regionCode && (
+          <span
+            className="topbar-region"
+            title={`Trending region: ${regionName || regionCode}`}
+            aria-label={`Region ${regionName || regionCode}`}
+          >
+            {regionCode}
+          </span>
+        )}
         <div
           className="presence-status"
           role="status"
@@ -89,7 +110,7 @@ export function Topbar() {
           id="jamBtn"
           type="button"
           aria-label="Start or join a Jam"
-          onClick={openJamModal}
+          onClick={() => openJamModal()}
         >
           <JamIcon />
           <span id="jamBtnText">

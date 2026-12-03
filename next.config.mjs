@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -11,6 +11,10 @@ const nextConfig = {
   poweredByHeader: false,
   turbopack: {
     root: __dirname,
+  },
+  webpack(config) {
+    config.resolve.alias["@"] = join(__dirname, "src");
+    return config;
   },
   async headers() {
     return [

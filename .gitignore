@@ -5,6 +5,7 @@ mahabharat-60s/
 jaswant-untold-30s/
 
 # Tooling / local state
+data/
 .freebuff/
 .cloud-attachments/
 .agents/
@@ -15,7 +16,11 @@ next-env.d.ts
 *.tsbuildinfo
 .DS_Store
 *.log
+*.mp4
+mobile/.p*.png
 
-# YouTube cookies (never commit)
+# YouTube cookies & secrets (never commit)
 cookies.txt
 .secrets/
+.env
+.env*.local

@@ -87,4 +87,4 @@ export interface ToastItem {
   kind: "" | "ok" | "err" | "downloading";
 }
 
-export type ViewName = "home" | "search" | "library" | "liked" | "playlist" | "downloads";
+export type ViewName = "home" | "search" | "library" | "liked" | "playlist" | "downloads" | "author" | "feedback" | "support";

@@ -1,0 +1,188 @@
+name: Verify & Deploy Tarang to Tablet
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "**.mp4"
+  workflow_dispatch:
+
+concurrency:
+  group: tarang-deploy
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: ESLint, TypeScript & Next Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run TypeScript check
+        run: npx tsc --noEmit
+
+      - name: Build Next.js production bundle
+        run: npm run build
+
+      - name: Package built .next bundle
+        run: tar -czf /tmp/tarang-next.tar.gz --exclude='.next/cache' .next
+
+      - name: Upload built .next bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: tarang-next-build
+          path: /tmp/tarang-next.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Notify Discord on CI verification failure
+        if: failure()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GITHUB_COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then exit 0; fi
+          node -e '
+            (async () => {
+              const payload = {
+                username: "Tarang CI/CD",
+                embeds: [{
+                  title: "❌ CI Verification Failed (ESLint / TypeScript / Build)",
+                  description: process.env.GITHUB_COMMIT_MSG || "Build check failed before deploy.",
+                  color: 15548997,
+                  fields: [
+                    { name: "Commit", value: "`" + process.env.GITHUB_SHA.slice(0, 7) + "`", inline: true },
+                    { name: "Branch", value: process.env.GITHUB_REF_NAME || "main", inline: true },
+                    { name: "Logs", value: `[View Action Run](${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID})`, inline: false }
+                  ],
+                  timestamp: new Date().toISOString()
+                }]
+              };
+              await fetch(process.env.DISCORD_WEBHOOK_URL, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+              });
+            })().catch(() => {});
+          '
+
+  deploy:
+    name: Deploy to Tablet & Verify Live
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built .next bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: tarang-next-build
+          path: /tmp
+
+      - name: Extract built .next bundle
+        run: tar -xzf /tmp/tarang-next.tar.gz
+
+      - name: Connect to Tailscale network
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Configure SSH for tablet
+        env:
+          TABLET_SSH_KEY: ${{ secrets.TABLET_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$TABLET_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p 8022 -H 100.105.58.30 >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Sync code & .next bundle to tablet and restart PM2
+        id: deploy_tablet
+        run: |
+          SSH_CMD="ssh -i ~/.ssh/id_deploy -p 8022 -o StrictHostKeyChecking=accept-new"
+          TARGET="u0_a222@100.105.58.30:~/tarang"
+
+          rsync -avz --delete -e "$SSH_CMD" src/ "$TARGET/src/"
+          rsync -avz --delete -e "$SSH_CMD" server/ "$TARGET/server/"
+          rsync -avz -e "$SSH_CMD" public/ "$TARGET/public/"
+          rsync -avz -e "$SSH_CMD" package.json package-lock.json next.config.mjs tsconfig.json eslint.config.mjs "$TARGET/"
+          rsync -avz --delete -e "$SSH_CMD" .next/ "$TARGET/.next/"
+
+          $SSH_CMD u0_a222@100.105.58.30 '
+            set -e
+            cd ~/tarang
+            pm2 restart tarang
+            for i in $(seq 1 15); do
+              if HEALTH_JSON=$(curl -fsS http://127.0.0.1:8787/api/health 2>/dev/null); then
+                echo "Local tablet health OK:"
+                echo "$HEALTH_JSON"
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "Tablet server did not respond healthy in time" >&2
+            exit 1
+          '
+
+      - name: Verify live public site health
+        id: verify_live
+        run: |
+          HEALTH=$(curl -fsS --max-time 15 https://tarang.somesh.tech/api/health)
+          echo "Live health: $HEALTH"
+          echo "$HEALTH" | grep -q '"ok":true'
+          echo "live_health=$HEALTH" >> "$GITHUB_OUTPUT"
+
+      - name: Acknowledge deployment on Discord
+        if: always()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DEPLOY_STATUS: ${{ job.status }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          LIVE_HEALTH: ${{ steps.verify_live.outputs.live_health }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then exit 0; fi
+          node -e '
+            (async () => {
+              const ok = process.env.DEPLOY_STATUS === "success";
+              const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+              const payload = {
+                username: "Tarang CI/CD",
+                embeds: [{
+                  title: ok ? "✅ Tarang Verified & Deployed Live" : "❌ Tarang Deploy Failed",
+                  description: process.env.COMMIT_MSG || "Triggered workflow run",
+                  color: ok ? 14286667 : 15548997,
+                  fields: [
+                    { name: "Checks", value: "ESLint ✅ · TypeScript ✅ · Next Build ✅", inline: false },
+                    { name: "Commit", value: "`" + process.env.GITHUB_SHA.slice(0, 7) + "`", inline: true },
+                    { name: "Site", value: "[tarang.somesh.tech](https://tarang.somesh.tech)", inline: true },
+                    ...(process.env.LIVE_HEALTH ? [{ name: "Tablet Health", value: "```json\n" + process.env.LIVE_HEALTH + "\n```", inline: false }] : []),
+                    { name: "Action Run", value: `[Open Logs](${runUrl})`, inline: false }
+                  ],
+                  timestamp: new Date().toISOString()
+                }]
+              };
+              await fetch(process.env.DISCORD_WEBHOOK_URL, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+              });
+            })().catch(() => {});
+          '

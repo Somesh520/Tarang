@@ -7,6 +7,9 @@ import { fmtTime, upgradeThumbnail } from "@/lib/store";
 import { taste } from "@/lib/taste";
 import type { ShelfData, Track } from "@/lib/types";
 import { CheckIcon, HeartIcon, ListIcon, MoreIcon, PlayIcon, TrashIcon } from "./Icons";
+import { AuthorView } from "./AuthorView";
+import { FeedbackView } from "./FeedbackView";
+import { SupportView } from "./SupportView";
 
 function ThumbImg({ src, className }: { src: string; className?: string }) {
   const [imgSrc, setImgSrc] = useState(() => upgradeThumbnail(src));
@@ -268,16 +271,43 @@ function EmptyState({ title, text }: { title: string; text: string }) {
   );
 }
 
+type SponsorEntry = {
+  id: string;
+  name: string;
+  amountInr?: number;
+  note?: string;
+  createdAt?: string;
+};
+
 function HomeView() {
-  const { runSearch, registerList } = useTarang();
+  const { runSearch, registerList, setView } = useTarang();
   const [shelves, setShelves] = useState<ShelfData[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sponsors, setSponsors] = useState<SponsorEntry[]>([]);
+  const [sponsorCount, setSponsorCount] = useState(0);
   const [warmInfo, setWarmInfo] = useState<{ warm: boolean; plays: number; seeds: string[] }>({
     warm: false,
     plays: 0,
     seeds: HOME_QUICK,
   });
+  const [regionName, setRegionName] = useState<string>("");
+
+  useEffect(() => {
+    let active = true;
+    void api<{ sponsors: SponsorEntry[]; totalCount: number }>("/api/support/sponsors")
+      .then((res) => {
+        if (!active) return;
+        setSponsors(res.sponsors || []);
+        setSponsorCount(res.totalCount || res.sponsors?.length || 0);
+      })
+      .catch(() => {
+        /* ignore optional sponsor wall error */
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -305,7 +335,9 @@ function HomeView() {
                 tracks: [] as Track[],
               })),
             ),
-            api<{ shelves: { key: string; title: string; query: string; tracks: Track[] }[] }>("/api/home?limit=5").catch(() => ({
+            api<{ country?: string; countryName?: string; shelves: { key: string; title: string; query: string; tracks: Track[] }[] }>("/api/home?limit=7").catch(() => ({
+              country: "IN",
+              countryName: "India",
               shelves: [],
             })),
           ]);
@@ -313,10 +345,14 @@ function HomeView() {
 
           const related = results[0].tracks || [];
           const artistPools = results.slice(1, 1 + seeds.length).map((r: any) => (r.tracks as Track[]) || []);
-          const curated = (results[1 + seeds.length] as any)?.shelves || [];
+          const homeRes = results[1 + seeds.length] as any;
+          const curated = homeRes?.shelves || [];
+          const homeCountry = typeof homeRes?.country === "string" && homeRes.country ? homeRes.country : "IN";
+          const homeCountryName = typeof homeRes?.countryName === "string" && homeRes.countryName ? homeRes.countryName : "your region";
+          setRegionName(homeCountryName);
 
           const trendingShelf = curated.find((s: any) => s.key === "trending");
-          const latestHindiShelf = curated.find((s: any) => s.key === "latest-hindi");
+          const latestHindiShelf = curated.find((s: any) => s.key === "latest-hindi" || s.key === "pop");
           const freshPool = [...(trendingShelf?.tracks || []), ...(latestHindiShelf?.tracks || [])];
 
           const pool = [...related, ...artistPools.flat(), ...freshPool];
@@ -324,23 +360,36 @@ function HomeView() {
           const because = last ? taste.rank(related, { seed: last as Track, excludeIds: [last.id], limit: 14 }) : [];
 
           const nextShelves: ShelfData[] = [];
-          if (forYou.length) {
-            nextShelves.push({
-              key: "for-you",
-              title: "Made for you",
-              subtitle: `${profile.plays} plays · fresh mix tuned to your vibe`,
-              tracks: registerList("for-you", forYou),
-              query: null,
-            });
-          }
-          if (trendingShelf?.tracks?.length) {
-            nextShelves.push({
-              key: `home-${trendingShelf.key}`,
-              title: "🔥 " + trendingShelf.title,
-              subtitle: "What India is streaming right now",
-              tracks: registerList(`home-${trendingShelf.key}`, trendingShelf.tracks),
-              query: trendingShelf.query,
-            });
+          const pushTrending = () => {
+            if (trendingShelf?.tracks?.length) {
+              nextShelves.push({
+                key: `home-${trendingShelf.key}`,
+                title: "🔥 " + trendingShelf.title,
+                subtitle: `What ${homeCountryName} is streaming right now`,
+                tracks: registerList(`home-${trendingShelf.key}`, trendingShelf.tracks),
+                query: trendingShelf.query,
+              });
+            }
+          };
+          const pushForYou = () => {
+            if (forYou.length) {
+              nextShelves.push({
+                key: "for-you",
+                title: "Made for you",
+                subtitle: `${profile.plays} plays · fresh mix tuned to your vibe`,
+                tracks: registerList("for-you", forYou),
+                query: null,
+              });
+            }
+          };
+
+          // For international regions, feature local country charts at the very top above personal history
+          if (homeCountry !== "IN") {
+            pushTrending();
+            pushForYou();
+          } else {
+            pushForYou();
+            pushTrending();
           }
           if (because.length && last) {
             nextShelves.push({
@@ -381,10 +430,11 @@ function HomeView() {
           setShelves(nextShelves);
           setLoading(false);
         } else {
-          const data = await api<{ shelves: { key: string; title: string; query: string; tracks: Track[] }[] }>(
+          const data = await api<{ countryName?: string; shelves: { key: string; title: string; query: string; tracks: Track[] }[] }>(
             "/api/home?limit=4",
           );
           if (cancelled) return;
+          if (data.countryName) setRegionName(data.countryName);
           const initial = (data.shelves || [])
             .filter((s) => s.tracks.length)
             .map((s) => ({
@@ -437,7 +487,9 @@ function HomeView() {
     <>
       <div className="greeting">
         <span className="eyebrow">
-          {warmInfo.warm ? `Tuned to your last ${warmInfo.plays} plays` : "Tarang · instant music"}
+          {warmInfo.warm
+            ? `Tuned to your last ${warmInfo.plays} plays${regionName ? ` · ${regionName}` : ""}`
+            : `Tarang · ${regionName ? `${regionName} charts` : "instant music"}`}
         </span>
         <h1>
           {greeting}, <span className="serif">listener.</span>
@@ -455,6 +507,40 @@ function HomeView() {
           ))}
         </div>
       </div>
+
+      <section className="section sponsors-section" aria-label="Tarang Sponsors">
+        <div className="sponsors-wall">
+          <div className="sponsors-inline">
+            <span className="sponsors-eyebrow">
+              {sponsors.length > 0 ? `★ Sponsors (${sponsorCount})` : "★ Sponsors"}
+            </span>
+            {sponsors.length > 0 ? (
+              <div className="sponsors-pills">
+                {sponsors.map((sp) => (
+                  <span
+                    key={sp.id}
+                    className="sponsor-chip"
+                    title={sp.note ? `${sp.name}: "${sp.note}"` : sp.name}
+                  >
+                    <span className="sponsor-avatar" aria-hidden="true">
+                      {sp.name.trim().charAt(0).toUpperCase() || "S"}
+                    </span>
+                    <strong>{sp.name}</strong>
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <span className="sponsors-empty-copy">
+                Support hosting to keep Tarang ad-free &amp; feature your name here.
+              </span>
+            )}
+          </div>
+          <button className="sponsor-cta-btn" type="button" onClick={() => setView("support")}>
+            <HeartIcon filled />
+            <span>Support Server</span>
+          </button>
+        </div>
+      </section>
 
       {loading ? (
         <div id="shelves">
@@ -891,11 +977,14 @@ function DownloadsView() {
 }
 
 export function ActiveView() {
-  const { view, viewParams } = useTarang();
+  const { view, viewParams, setView } = useTarang();
   if (view === "search") return <SearchView />;
   if (view === "library") return <LibraryView />;
   if (view === "liked") return <LikedView />;
   if (view === "playlist") return <PlaylistView id={viewParams.id} />;
   if (view === "downloads") return <DownloadsView />;
+  if (view === "author") return <AuthorView />;
+  if (view === "feedback") return <FeedbackView />;
+  if (view === "support") return <SupportView onBackHome={() => setView("home")} />;
   return <HomeView />;
 }

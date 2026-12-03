@@ -6,20 +6,61 @@
  * its own HTTP types to these.
  */
 
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { HOME_SHELVES, relatedTracks, searchTracks, type Track } from "./youtube.ts";
+import { countryChartTracks, countryDisplayName, normalizeCountry, relatedTracks, searchTracks, shelvesForCountry, type Track } from "./youtube.ts";
 import {
   cachedMeta,
+  isTrackCached,
   rememberMeta,
   resolve,
   resolverStatus,
   ResolveError,
 } from "./resolver.ts";
 import { fetchLyrics } from "./lyrics.ts";
-import { headAudio, parseQuality, streamAudio } from "./stream.ts";
+import { audioHeadCacheStats, headAudio, parseQuality, prewarmTrackHead, streamAudio } from "./stream.ts";
+
+const HOME_CACHE_TTL_MS = 5 * 60_000;
+const PREWARM_LIMIT = 8;
+const PREWARM_GAP_MS = 2_500;
+type HomePayload = { country: string; countryName: string; shelves: Array<{ key: string; title: string; query: string; tracks: Track[] }> };
+const homeCache = new Map<string, { payload: HomePayload; expiresAt: number }>();
+const homeInflight = new Map<string, Promise<HomePayload>>();
+let prewarmActive = false;
+
+function detectCountry(req: Request, url: URL): string {
+  const forced = url.searchParams.get("country")?.trim().toUpperCase();
+  if (forced && /^[A-Z]{2}$/.test(forced) && forced !== "XX" && forced !== "T1" && forced !== "ZZ") return forced;
+
+  const cf = req.headers.get("cf-ipcountry")?.trim().toUpperCase();
+  if (cf && /^[A-Z]{2}$/.test(cf) && cf !== "XX" && cf !== "T1" && cf !== "ZZ") return cf;
+
+  const acceptLang = req.headers.get("accept-language") || "";
+  const langMatch = acceptLang.match(/\b[a-z]{2,3}-([A-Z]{2})\b/);
+  if (langMatch?.[1]) return normalizeCountry(langMatch[1]);
+
+  return "IN";
+}
+
+function schedulePrewarm(trackIds: string[]): void {
+  if (process.env.YT_PREWARM === "0" || prewarmActive || trackIds.length === 0) return;
+  const targets = Array.from(new Set(trackIds)).slice(0, PREWARM_LIMIT);
+  prewarmActive = true;
+  void (async () => {
+    try {
+      for (let i = 0; i < targets.length; i += 1) {
+        if (i > 0) await new Promise((r) => setTimeout(r, PREWARM_GAP_MS));
+        const ok = await prewarmTrackHead(targets[i], "hifi").catch(() => false);
+        if (!ok) break;
+      }
+    } finally {
+      prewarmActive = false;
+    }
+  })();
+}
 import {
   createJamRoom,
   getJamRoomState,
@@ -32,9 +73,103 @@ import {
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const PUBLIC_DIR = join(ROOT, "public");
+const DATA_DIR = join(ROOT, "data");
+const FEEDBACK_FILE = join(DATA_DIR, "feedback.jsonl");
+const SUPPORT_FILE = join(DATA_DIR, "support.jsonl");
+const SCREENSHOTS_DIR = join(DATA_DIR, "screenshots");
+const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
 const LAUNCH_FILE = join(ROOT, "launch", "index.html");
 const PRESENCE_TTL_MS = 60_000;
 const presenceClients = new Map<string, number>();
+const feedbackLimits = new Map<string, number>();
+const recentPlayLogs = new Map<string, number>();
+const rateBuckets = new Map<string, number[]>();
+const recentResolveCounts = new Map<string, number>();
+
+function checkResolveRateLimit(ip: string, videoId: string): Response | null {
+  const now = Date.now();
+  const dedupeKey = `${ip}:${videoId}`;
+  if (now - (recentResolveCounts.get(dedupeKey) || 0) < 30_000) return null;
+
+  const burst = checkRateLimit("res-min", ip, 12, 60_000);
+  if (burst) return burst;
+  const hourly = checkRateLimit("res-hr", ip, 80, 3_600_000);
+  if (hourly) return hourly;
+
+  recentResolveCounts.set(dedupeKey, now);
+  if (recentResolveCounts.size > 1500) {
+    for (const [k, ts] of recentResolveCounts) {
+      if (now - ts > 60_000) recentResolveCounts.delete(k);
+    }
+  }
+  return null;
+}
+
+function clientIp(req: Request): string {
+  return (
+    req.headers.get("cf-connecting-ip") ||
+    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    "local"
+  );
+}
+
+function checkRateLimit(scope: string, key: string, limit: number, windowMs: number): Response | null {
+  const now = Date.now();
+  const fullKey = `${scope}:${key}`;
+  const stamps = (rateBuckets.get(fullKey) || []).filter((ts) => now - ts < windowMs);
+  if (stamps.length >= limit) {
+    const oldest = stamps[0] || now;
+    const retrySec = Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000));
+    rateBuckets.set(fullKey, stamps);
+    return new Response(
+      JSON.stringify({
+        error: "RATE_LIMITED",
+        message: `Too many requests. Please wait ${retrySec}s and try again.`,
+      }),
+      {
+        status: 429,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Retry-After": String(retrySec),
+        },
+      },
+    );
+  }
+  stamps.push(now);
+  rateBuckets.set(fullKey, stamps);
+  if (rateBuckets.size > 2000) {
+    for (const [k, list] of rateBuckets) {
+      if (!list.length || now - list[list.length - 1] > 3_600_000) rateBuckets.delete(k);
+    }
+  }
+  return null;
+}
+
+function logSongPlay(req: Request, id: string) {
+  const range = (req.headers.get("range") || "").trim();
+  // Only log initial playback request (bytes=0-... or un-ranged), never subsequent mid-track chunks
+  if (range && !/^bytes=0-/i.test(range)) return;
+
+  const rawIp = clientIp(req);
+  const country = (req.headers.get("cf-ipcountry") || "").trim().toUpperCase() || (rawIp === "local" ? "LOCAL" : "XX");
+  const daySalt = new Date().toISOString().slice(0, 10);
+  const anonTag = createHash("sha256").update(`${daySalt}:${rawIp}`).digest("hex").slice(0, 4);
+
+  const now = Date.now();
+  const dedupeKey = `${anonTag}:${id}`;
+  if (now - (recentPlayLogs.get(dedupeKey) || 0) < 25_000) return;
+  recentPlayLogs.set(dedupeKey, now);
+  if (recentPlayLogs.size > 1000) {
+    for (const [k, ts] of recentPlayLogs) {
+      if (now - ts > 60_000) recentPlayLogs.delete(k);
+    }
+  }
+
+  const meta = cachedMeta(id);
+  const label = meta ? `${meta.title}${meta.artist ? ` · ${meta.artist}` : ""}` : id;
+  console.log(`[play] ${label} · ${country} · #${anonTag}`);
+}
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -92,13 +227,16 @@ export async function handleRequest(req: Request): Promise<Response> {
       return json({
         ok: status.available !== false,
         resolver: status,
+        ramCache: audioHeadCacheStats(),
         pid: process.pid,
         uptime: Math.round(process.uptime()),
       });
     }
 
     if (path === "/api/presence") {
-      if (req.method === "GET") return json({ activeVisitors: activeVisitorCount() });
+      const country = detectCountry(req, url);
+      const countryName = countryDisplayName(country);
+      if (req.method === "GET") return json({ activeVisitors: activeVisitorCount(), country, countryName });
       if (req.method !== "POST") return fail("METHOD_NOT_ALLOWED", "Use GET or POST.", 405);
 
       let payload: unknown;
@@ -118,31 +256,73 @@ export async function handleRequest(req: Request): Promise<Response> {
       }
 
       presenceClients.set(payload.id, Date.now());
-      return json({ activeVisitors: activeVisitorCount() });
+      return json({ activeVisitors: activeVisitorCount(), country, countryName });
     }
 
     if (path === "/api/home") {
+      const limited = checkRateLimit("home", clientIp(req), 24, 60_000);
+      if (limited) return limited;
+      const country = detectCountry(req, url);
+      const countryName = countryDisplayName(country);
+      const allShelves = shelvesForCountry(country);
+
       const offset = Number(url.searchParams.get("offset") || 0);
-      const requestedLimit = Number(url.searchParams.get("limit") || HOME_SHELVES.length);
+      const requestedLimit = Number(url.searchParams.get("limit") || allShelves.length);
       if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(requestedLimit) || requestedLimit < 1) {
         return fail("BAD_PAGINATION", "Invalid home shelf range.");
       }
-      const shelvesToLoad = HOME_SHELVES.slice(offset, offset + Math.min(requestedLimit, HOME_SHELVES.length));
-      const shelves = await Promise.all(
-        shelvesToLoad.map(async (shelf) => {
-          try {
-            const tracks = await searchTracks(shelf.query, 14);
-            tracks.forEach((track) => rememberMeta(track));
-            return { ...shelf, tracks };
-          } catch (err) {
-            return { ...shelf, tracks: [] as Track[] };
+      const limit = Math.min(requestedLimit, allShelves.length);
+      const cacheKey = `${country}:${offset}:${limit}`;
+      const cachedHome = homeCache.get(cacheKey);
+      if (cachedHome && Date.now() < cachedHome.expiresAt) {
+        return json(cachedHome.payload);
+      }
+
+      let pending = homeInflight.get(cacheKey);
+      if (!pending) {
+        const shelvesToLoad = allShelves.slice(offset, offset + limit);
+        pending = (async () => {
+          const shelves = await Promise.all(
+            shelvesToLoad.map(async (shelf) => {
+              try {
+                let tracks: Track[] = [];
+                if (shelf.key === "trending" && country !== "IN") {
+                  tracks = await countryChartTracks(country, 14);
+                }
+                if (!tracks.length) {
+                  tracks = await searchTracks(shelf.query, 14, country);
+                }
+                tracks.forEach((track) => rememberMeta(track));
+                return { ...shelf, tracks };
+              } catch {
+                return { ...shelf, tracks: [] as Track[] };
+              }
+            }),
+          );
+          const payload: HomePayload = {
+            country,
+            countryName,
+            shelves: shelves.filter((s) => s.tracks.length > 0),
+          };
+          if (payload.shelves.length > 0) {
+            homeCache.set(cacheKey, { payload, expiresAt: Date.now() + HOME_CACHE_TTL_MS });
+            // Politely warm top featured tracks from each shelf into the RAM head cache.
+            const featuredIds = payload.shelves.flatMap((s) => s.tracks.slice(0, 2).map((t) => t.id));
+            schedulePrewarm(featuredIds);
           }
-        }),
-      );
-      return json({ shelves: shelves.filter((s) => s.tracks.length > 0) });
+          return payload;
+        })().finally(() => {
+          homeInflight.delete(cacheKey);
+        });
+        homeInflight.set(cacheKey, pending);
+      }
+
+      return json(await pending);
     }
 
     if (path === "/api/related") {
+      const limited = checkRateLimit("related", clientIp(req), 35, 60_000);
+      if (limited) return limited;
       const id = url.searchParams.get("id") || "";
       if (!VIDEO_ID.test(id)) return fail("BAD_ID", "Invalid track id.");
       const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 20, 1), 30);
@@ -153,10 +333,12 @@ export async function handleRequest(req: Request): Promise<Response> {
     }
 
     if (path === "/api/search") {
+      const limited = checkRateLimit("search", clientIp(req), 25, 60_000);
+      if (limited) return limited;
       const q = (url.searchParams.get("q") || "").trim();
       if (q.length < 2) return fail("BAD_QUERY", "Search needs at least 2 characters.");
       const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 24, 1), 40);
-      const tracks = await searchTracks(q, limit);
+      const tracks = await searchTracks(q, limit, detectCountry(req, url));
       tracks.forEach((track) => rememberMeta(track));
       return json({ query: q, count: tracks.length, tracks });
     }
@@ -165,11 +347,16 @@ export async function handleRequest(req: Request): Promise<Response> {
       const id = url.searchParams.get("id") || "";
       if (!VIDEO_ID.test(id)) return fail("BAD_ID", "Invalid track id.");
       const quality = parseQuality(url.searchParams.get("quality"));
+      if (!isTrackCached(id, quality)) {
+        const limited = checkResolveRateLimit(clientIp(req), id);
+        if (limited) return limited;
+      }
 
       const known = cachedMeta(id);
       if (known) {
         // Resolve in parallel with the player starting; cached URLs return instantly.
         const resolved = await resolve(id, quality).catch(() => null);
+        if (resolved) void prewarmTrackHead(id, quality);
         return json({
           track: known,
           cached: true,
@@ -185,6 +372,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       }
 
       const resolved = await resolve(id, quality);
+      void prewarmTrackHead(id, quality);
       return json({
         track: resolved.track,
         quality: {
@@ -197,6 +385,8 @@ export async function handleRequest(req: Request): Promise<Response> {
     }
 
     if (path === "/api/lyrics") {
+      const limited = checkRateLimit("lyrics", clientIp(req), 45, 60_000);
+      if (limited) return limited;
       const id = url.searchParams.get("id") || "";
       if (!VIDEO_ID.test(id)) return fail("BAD_ID", "Invalid track id.");
 
@@ -229,7 +419,21 @@ export async function handleRequest(req: Request): Promise<Response> {
       if (!VIDEO_ID.test(id)) return fail("BAD_ID", "Invalid track id.");
       const quality = parseQuality(url.searchParams.get("quality"));
       if (req.method === "HEAD") return headAudio(id, quality);
-      return await streamAudio(req, id, quality);
+
+      const ip = clientIp(req);
+      const chunkLimited = checkRateLimit("chunks", ip, 160, 60_000);
+      if (chunkLimited) return chunkLimited;
+
+      const range = (req.headers.get("range") || "").trim();
+      const isInitial = !range || /^bytes=0-/i.test(range);
+      if (isInitial && !isTrackCached(id, quality)) {
+        const limited = checkResolveRateLimit(ip, id);
+        if (limited) return limited;
+      }
+
+      const res = await streamAudio(req, id, quality);
+      if (url.searchParams.get("prefetch") !== "1") logSongPlay(req, id);
+      return res;
     }
 
     if (path === "/api/jam/create") {
@@ -322,6 +526,378 @@ export async function handleRequest(req: Request): Promise<Response> {
       return subscribeJamEvents(code, clientId, name);
     }
 
+    if (path === "/api/feedback") {
+      if (req.method === "POST") {
+        const ctype = (req.headers.get("content-type") || "").toLowerCase();
+        let kind: "bug" | "suggestion" = "suggestion";
+        let message = "";
+        let contact = "";
+        let context = "";
+        let screenshotBytes: Uint8Array | null = null;
+
+        if (ctype.includes("multipart/form-data")) {
+          let form: FormData;
+          try {
+            form = await req.formData();
+          } catch {
+            return fail("BAD_FORM", "Invalid multipart upload.");
+          }
+          kind = form.get("kind") === "bug" ? "bug" : "suggestion";
+          const rawMsg = form.get("message");
+          const rawContact = form.get("contact");
+          const rawContext = form.get("context");
+          message = typeof rawMsg === "string" ? rawMsg.trim() : "";
+          contact = typeof rawContact === "string" ? rawContact.trim().slice(0, 120) : "";
+          context = typeof rawContext === "string" ? rawContext.trim().slice(0, 300) : "";
+
+          const file = form.get("screenshot");
+          if (file instanceof File && file.size > 0) {
+            if (kind !== "bug") {
+              return fail("BAD_SCREENSHOT", "Screenshots are only supported for bug reports.");
+            }
+            if (file.size > MAX_SCREENSHOT_BYTES) {
+              return fail("FILE_TOO_LARGE", "Screenshot must be 2 MB or smaller.", 413);
+            }
+            const ft = (file.type || "").toLowerCase();
+            if (ft && ft !== "image/jpeg" && ft !== "image/jpg") {
+              return fail("BAD_IMAGE_TYPE", "Screenshot must be a JPEG image (.jpg / .jpeg).");
+            }
+            const buf = new Uint8Array(await file.arrayBuffer());
+            if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8 || buf[2] !== 0xff) {
+              return fail("BAD_IMAGE_TYPE", "Invalid JPEG image file.");
+            }
+            screenshotBytes = buf;
+          }
+        } else {
+          let body: any = {};
+          try {
+            body = await req.json();
+          } catch {
+            return fail("BAD_JSON", "Invalid JSON payload.");
+          }
+          kind = body.kind === "bug" ? "bug" : "suggestion";
+          message = typeof body.message === "string" ? body.message.trim() : "";
+          contact = typeof body.contact === "string" ? body.contact.trim().slice(0, 120) : "";
+          context = typeof body.context === "string" ? body.context.trim().slice(0, 300) : "";
+        }
+
+        if (message.length < 5) {
+          return fail("BAD_FEEDBACK", "Please write at least 5 characters.");
+        }
+        if (message.length > 2000) {
+          return fail("BAD_FEEDBACK", "Message must be under 2000 characters.");
+        }
+
+        const callerIp =
+          req.headers.get("cf-connecting-ip") ||
+          req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+          "local";
+        const now = Date.now();
+        const prevAt = feedbackLimits.get(callerIp) || 0;
+        if (now - prevAt < 8_000) {
+          return fail("RATE_LIMIT", "Please wait a few seconds before sending again.", 429);
+        }
+        feedbackLimits.set(callerIp, now);
+        if (feedbackLimits.size > 500) feedbackLimits.clear();
+
+        const id = `fb_${now.toString(36)}`;
+        const createdAt = new Date(now).toISOString();
+        let screenshotRel = "";
+        if (screenshotBytes) {
+          await mkdir(SCREENSHOTS_DIR, { recursive: true });
+          const shotName = `${id}.jpg`;
+          await writeFile(join(SCREENSHOTS_DIR, shotName), screenshotBytes);
+          screenshotRel = `data/screenshots/${shotName}`;
+        }
+
+        const entry = {
+          id,
+          kind,
+          message,
+          ...(contact ? { contact } : {}),
+          ...(context ? { context } : {}),
+          ...(screenshotRel ? { screenshot: screenshotRel } : {}),
+          createdAt,
+        };
+
+        await mkdir(DATA_DIR, { recursive: true });
+        await appendFile(FEEDBACK_FILE, `${JSON.stringify(entry)}\n`, "utf8");
+        console.log(
+          `[feedback] [${kind.toUpperCase()}] ${message.replace(/\s+/g, " ").slice(0, 140)}${contact ? ` (${contact})` : ""}${screenshotBytes ? ` [img ${(screenshotBytes.length / 1024).toFixed(0)}KB]` : ""}`,
+        );
+
+        const webhook = process.env.FEEDBACK_WEBHOOK_URL?.trim();
+        if (webhook) {
+          const isBug = kind === "bug";
+          const fields = [
+            ...(contact ? [{ name: "From", value: contact, inline: true }] : []),
+            { name: "ID", value: entry.id, inline: true },
+            ...(context ? [{ name: "Context", value: context, inline: false }] : []),
+          ];
+          const payload: any = {
+            username: "Tarang Feedback",
+            embeds: [
+              {
+                title: isBug ? "Bug Report" : "Feature Suggestion",
+                description: message,
+                color: isBug ? 0xff6b6b : 0xd9ff4b,
+                fields,
+                ...(screenshotBytes ? { image: { url: "attachment://bug-screenshot.jpg" } } : {}),
+                timestamp: entry.createdAt,
+              },
+            ],
+          };
+
+          if (screenshotBytes) {
+            const whForm = new FormData();
+            whForm.append("payload_json", JSON.stringify(payload));
+            whForm.append(
+              "files[0]",
+              new Blob([screenshotBytes as unknown as BlobPart], { type: "image/jpeg" }),
+              "bug-screenshot.jpg",
+            );
+            void fetch(webhook, { method: "POST", body: whForm })
+              .then((r) => {
+                if (!r.ok) console.error("[feedback] webhook error:", r.status);
+              })
+              .catch((err) => {
+                console.error("[feedback] webhook fetch failed:", err?.message || err);
+              });
+          } else {
+            void fetch(webhook, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            })
+              .then((r) => {
+                if (!r.ok) console.error("[feedback] webhook error:", r.status);
+              })
+              .catch((err) => {
+                console.error("[feedback] webhook fetch failed:", err?.message || err);
+              });
+          }
+        }
+        return json({ ok: true, id: entry.id, createdAt: entry.createdAt });
+      }
+
+      if (req.method === "GET") {
+        const host = (req.headers.get("host") || "").toLowerCase();
+        const isLocalDirect =
+          !req.headers.get("cf-connecting-ip") &&
+          !req.headers.get("x-forwarded-for") &&
+          (host === "localhost" || host.startsWith("localhost:") || host === "127.0.0.1" || host.startsWith("127.0.0.1:"));
+        const adminKey = process.env.FEEDBACK_ADMIN_KEY?.trim();
+        const suppliedKey = url.searchParams.get("key")?.trim();
+        if (!isLocalDirect && (!adminKey || suppliedKey !== adminKey)) {
+          return fail("FORBIDDEN", "Restricted endpoint.", 403);
+        }
+        if (!existsSync(FEEDBACK_FILE)) return json({ items: [] });
+        const raw = await readFile(FEEDBACK_FILE, "utf8");
+        const items = raw
+          .split("\n")
+          .filter(Boolean)
+          .slice(-200)
+          .reverse()
+          .map((line) => {
+            try {
+              return JSON.parse(line);
+            } catch {
+              return null;
+            }
+          })
+          .filter(Boolean);
+        return json({ items });
+      }
+      return fail("METHOD_NOT_ALLOWED", "Use GET or POST.", 405);
+    }
+
+    if (path === "/api/support/config") {
+      const keyId = process.env.RAZORPAY_KEY_ID?.trim() || "";
+      const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || "";
+      return json({ enabled: Boolean(keyId && keySecret), currency: "INR" });
+    }
+
+    if (path === "/api/support/sponsors") {
+      let sponsors: Array<{ id: string; name: string; amountInr?: number; note?: string; createdAt: string }> = [];
+      let totalCount = 0;
+      try {
+        if (existsSync(SUPPORT_FILE)) {
+          const raw = await readFile(SUPPORT_FILE, "utf8");
+          const rows = raw
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .map((line) => {
+              try {
+                return JSON.parse(line);
+              } catch {
+                return null;
+              }
+            })
+            .filter((row): row is Record<string, any> => Boolean(row && row.paymentId));
+          totalCount = rows.length;
+          sponsors = rows
+            .slice(-40)
+            .reverse()
+            .map((item, idx) => ({
+              id: typeof item.id === "string" && item.id ? item.id : `sup_${idx}`,
+              name:
+                typeof item.supporter === "string" && item.supporter.trim()
+                  ? item.supporter.trim().slice(0, 80)
+                  : "Kind Listener",
+              ...(typeof item.note === "string" && item.note.trim() ? { note: item.note.trim().slice(0, 140) } : {}),
+              createdAt: typeof item.createdAt === "string" ? item.createdAt : "",
+            }));
+        }
+      } catch {
+        sponsors = [];
+      }
+      return json({ sponsors, totalCount });
+    }
+
+    if (path === "/api/support/order") {
+      if (req.method !== "POST") return fail("METHOD_NOT_ALLOWED", "Use POST.", 405);
+      const limited = checkRateLimit("support-order", clientIp(req), 10, 300_000);
+      if (limited) return limited;
+      const keyId = process.env.RAZORPAY_KEY_ID?.trim() || "";
+      const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || "";
+      if (!keyId || !keySecret) {
+        return fail("SUPPORT_DISABLED", "Support payments are not configured yet.", 503);
+      }
+
+      let body: any = {};
+      try {
+        body = await req.json();
+      } catch {
+        return fail("BAD_JSON", "Invalid JSON payload.");
+      }
+
+      const amountInr = Math.round(Number(body.amountInr || 0));
+      if (!Number.isFinite(amountInr) || amountInr < 5 || amountInr > 50_000) {
+        return fail("BAD_AMOUNT", "Minimum support amount is ₹5 (max ₹50,000).");
+      }
+      const supporter = typeof body.supporter === "string" ? body.supporter.trim().slice(0, 80) : "";
+      if (supporter.length < 2) {
+        return fail("BAD_SUPPORTER", "Please enter your name or @handle before continuing.");
+      }
+      const note = typeof body.note === "string" ? body.note.trim().slice(0, 200) : "";
+
+      const auth = Buffer.from(`${keyId}:${keySecret}`).toString("base64");
+      const rzpRes = await fetch("https://api.razorpay.com/v1/orders", {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          amount: amountInr * 100,
+          currency: "INR",
+          receipt: `tarang_${Date.now().toString(36)}`,
+          notes: {
+            purpose: "Tarang Server Cost Support",
+            ...(supporter ? { supporter } : {}),
+            ...(note ? { note } : {}),
+          },
+        }),
+      });
+
+      const orderData: any = await rzpRes.json().catch(() => ({}));
+      if (!rzpRes.ok || !orderData?.id) {
+        console.error("[support] Razorpay order error:", rzpRes.status, orderData);
+        return fail("RAZORPAY_ORDER_FAILED", orderData?.error?.description || "Couldn't create payment order.", 502);
+      }
+
+      return json({
+        ok: true,
+        keyId,
+        orderId: orderData.id,
+        amount: orderData.amount,
+        currency: orderData.currency || "INR",
+      });
+    }
+
+    if (path === "/api/support/verify") {
+      if (req.method !== "POST") return fail("METHOD_NOT_ALLOWED", "Use POST.", 405);
+      const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || "";
+      if (!keySecret) return fail("SUPPORT_DISABLED", "Support payments are not configured.", 503);
+
+      let body: any = {};
+      try {
+        body = await req.json();
+      } catch {
+        return fail("BAD_JSON", "Invalid JSON payload.");
+      }
+
+      const orderId = typeof body.razorpay_order_id === "string" ? body.razorpay_order_id.trim() : "";
+      const paymentId = typeof body.razorpay_payment_id === "string" ? body.razorpay_payment_id.trim() : "";
+      const signature = typeof body.razorpay_signature === "string" ? body.razorpay_signature.trim() : "";
+      const amountInr = Math.round(Number(body.amountInr || 0));
+      const supporter = typeof body.supporter === "string" ? body.supporter.trim().slice(0, 80) : "";
+      const note = typeof body.note === "string" ? body.note.trim().slice(0, 200) : "";
+
+      if (!orderId || !paymentId || !signature) {
+        return fail("BAD_PAYMENT", "Missing Razorpay verification fields.");
+      }
+
+      const expectedHex = createHmac("sha256", keySecret).update(`${orderId}|${paymentId}`).digest("hex");
+      const a = Buffer.from(expectedHex, "utf8");
+      const b = Buffer.from(signature, "utf8");
+      if (a.length !== b.length || !timingSafeEqual(a, b)) {
+        return fail("INVALID_SIGNATURE", "Payment signature verification failed.", 400);
+      }
+
+      const entry = {
+        id: `sup_${Date.now().toString(36)}`,
+        orderId,
+        paymentId,
+        amountInr: Number.isFinite(amountInr) && amountInr > 0 ? amountInr : undefined,
+        ...(supporter ? { supporter } : {}),
+        ...(note ? { note } : {}),
+        createdAt: new Date().toISOString(),
+      };
+
+      await mkdir(DATA_DIR, { recursive: true });
+      await appendFile(SUPPORT_FILE, `${JSON.stringify(entry)}\n`, "utf8");
+      console.log(`[support] Verified ₹${amountInr || "?"} payment ${paymentId}${supporter ? ` from ${supporter}` : ""}`);
+
+      const webhook = process.env.FEEDBACK_WEBHOOK_URL?.trim();
+      if (webhook) {
+        const fields = [
+          ...(amountInr > 0 ? [{ name: "Amount", value: `₹${amountInr} INR`, inline: true }] : []),
+          ...(supporter ? [{ name: "Supporter", value: supporter, inline: true }] : []),
+          { name: "Payment ID", value: paymentId, inline: false },
+          ...(note ? [{ name: "Note", value: note, inline: false }] : []),
+        ];
+        void fetch(webhook, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: "Tarang Support",
+            embeds: [
+              {
+                title: "Server Cost Support Received!",
+                description: "Thank you for helping keep Tarang online and ad-free.",
+                color: 0xd9ff4b,
+                fields,
+                timestamp: entry.createdAt,
+              },
+            ],
+          }),
+        }).catch(() => {});
+      }
+
+      return json({
+        ok: true,
+        paymentId,
+        supporter: entry.supporter || "Kind Listener",
+        amountInr: entry.amountInr || amountInr,
+      });
+    }
+
+    if (path === "/maintenance" || path === "/maintenance.html") {
+      return await fileResponse(join(PUBLIC_DIR, "maintenance.html"), 300);
+    }
+
     if (path === "/launch") {
       if (!existsSync(LAUNCH_FILE)) return new Response("Not found", { status: 404 });
       return await fileResponse(LAUNCH_FILE);
@@ -347,7 +923,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       console.error("[api]", path, err.code, err.detail || err.message);
       return json(
         { error: err.code, message: err.message, ...(err.detail ? { detail: err.detail } : {}) },
-        err.code === "UNAVAILABLE" ? 404 : 502,
+        err.code === "UNAVAILABLE" ? 404 : err.code === "RATE_LIMITED" ? 429 : 502,
       );
     }
     console.error("[api]", path, err);

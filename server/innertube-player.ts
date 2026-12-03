@@ -164,7 +164,7 @@ async function askPlayer(videoId: string, token: Session): Promise<any | null> {
 export async function directResolve(videoId: string, quality: Quality): Promise<DirectResult | null> {
   if (DIRECT_OFF) return null;
 
-  let token = await bootstrap();
+  const token = await bootstrap();
   if (!token) return null;
 
   let data = await askPlayer(videoId, token);

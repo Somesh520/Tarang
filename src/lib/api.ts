@@ -28,6 +28,22 @@ export async function apiPost<T = any>(path: string, payload: unknown): Promise<
   return data as T;
 }
 
+export async function apiPostForm<T = any>(path: string, form: FormData): Promise<T> {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+    body: form,
+  });
+  let data: any = {};
+  try {
+    data = await res.json();
+  } catch {
+    /* non-json */
+  }
+  if (!res.ok) throw new Error(data.message || `Request failed (${res.status})`);
+  return data as T;
+}
+
 export async function fetchTrackAudioBlob(
   id: string,
   onProgress?: (pct: number) => void,

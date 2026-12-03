@@ -23,6 +23,15 @@ const context = {
   },
 };
 
+function webContext(gl = "IN") {
+  return {
+    client: {
+      ...context.client,
+      gl,
+    },
+  };
+}
+
 /* ------------------------------------------------------------------------- */
 /* YouTube Music — the music catalogue, not the video site.                  */
 /*                                                                            */
@@ -43,6 +52,15 @@ const musicContext = {
     gl: "IN",
   },
 };
+
+function ytmContext(gl = "IN") {
+  return {
+    client: {
+      ...musicContext.client,
+      gl,
+    },
+  };
+}
 
 // Songs only — no albums, playlists, videos or podcasts.
 const SONGS_FILTER = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
@@ -194,9 +212,9 @@ const SEARCH_TTL = 6 * 60 * 60 * 1000; // 6 hours
 const searchInflight = new Map<string, Promise<Track[]>>();
 const relatedSearchInflight = new Map<string, Promise<Track[]>>();
 
-async function musicSearch(query: string, limit: number): Promise<Track[]> {
+async function musicSearch(query: string, limit: number, gl = "IN"): Promise<Track[]> {
   const data = await music("search", {
-    context: musicContext,
+    context: ytmContext(gl),
     query,
     params: SONGS_FILTER,
   });
@@ -306,9 +324,9 @@ function toTrack(video: any): Track | null {
   };
 }
 
-async function legacySearch(query: string, limit: number): Promise<Track[]> {
+async function legacySearch(query: string, limit: number, gl = "IN"): Promise<Track[]> {
   const data = await innertube("search", {
-    context,
+    context: webContext(gl),
     query,
     // filter to videos only
     params: "EgIQAQ%3D%3D",
@@ -324,11 +342,12 @@ async function legacySearch(query: string, limit: number): Promise<Track[]> {
 /* Public API                                                                */
 /* ------------------------------------------------------------------------- */
 
-export async function searchTracks(query: string, limit = 24): Promise<Track[]> {
+export async function searchTracks(query: string, limit = 24, gl = "IN"): Promise<Track[]> {
   const normalized = query.trim().toLowerCase().replace(/\s+/g, " ");
   if (!normalized) return [];
 
-  const cacheKey = `${normalized}:${limit}`;
+  const region = normalizeCountry(gl);
+  const cacheKey = `${region}:${normalized}:${limit}`;
   const cached = searchCache.get(cacheKey);
   if (cached) return cached;
 
@@ -338,14 +357,14 @@ export async function searchTracks(query: string, limit = 24): Promise<Track[]> 
   const task = (async () => {
     let tracks: Track[] = [];
     try {
-      tracks = await musicSearch(query, limit);
+      tracks = await musicSearch(query, limit, region);
     } catch (err) {
       console.error("[search] music catalogue failed:", err instanceof Error ? err.message : err);
     }
 
     if (tracks.length < 3) {
       try {
-        const fallback = await legacySearch(query, limit);
+        const fallback = await legacySearch(query, limit, region);
         const seen = new Set(tracks.map((track) => track.id));
         tracks = dedupe([...tracks, ...fallback.filter((track) => !seen.has(track.id))]).slice(0, limit);
       } catch (err) {
@@ -560,6 +579,45 @@ export async function relatedTracks(videoId: string, limit = 20, seedQuery?: str
   }
 }
 
+const COUNTRY_NAMES: Record<string, string> = {
+  IN: "India",
+  US: "United States",
+  GB: "United Kingdom",
+  CA: "Canada",
+  AU: "Australia",
+  DE: "Germany",
+  FR: "France",
+  JP: "Japan",
+  KR: "South Korea",
+  BR: "Brazil",
+  AE: "UAE",
+  SG: "Singapore",
+  PK: "Pakistan",
+  BD: "Bangladesh",
+  NP: "Nepal",
+};
+
+const regionDisplayNames =
+  typeof Intl !== "undefined" && typeof Intl.DisplayNames === "function"
+    ? new Intl.DisplayNames(["en"], { type: "region" })
+    : null;
+
+export function normalizeCountry(raw: string | null | undefined): string {
+  const code = (raw || "").trim().toUpperCase();
+  if (/^[A-Z]{2}$/.test(code) && code !== "XX" && code !== "T1" && code !== "ZZ") return code;
+  return "IN";
+}
+
+export function countryDisplayName(rawCode: string): string {
+  const code = normalizeCountry(rawCode);
+  if (COUNTRY_NAMES[code]) return COUNTRY_NAMES[code];
+  try {
+    return regionDisplayNames?.of(code) || code;
+  } catch {
+    return code;
+  }
+}
+
 export const HOME_SHELVES: { key: string; title: string; query: string }[] = [
   { key: "trending", title: "Trending Now · India", query: "Trending music India" },
   { key: "latest-hindi", title: "Fresh Bollywood & Hindi Hits", query: "Latest Hindi songs 2024" },
@@ -570,3 +628,85 @@ export const HOME_SHELVES: { key: string; title: string; query: string }[] = [
   { key: "lofi", title: "Chill & Lo-Fi Beats", query: "lofi study chill beats" },
   { key: "90s", title: "Evergreen 90s & 2000s Nostalgia", query: "90s 2000s bollywood classics" },
 ];
+
+const chartCache = new TtlCache<Track[]>(60);
+const CHART_TTL = 6 * 60 * 60 * 1000;
+const chartInflight = new Map<string, Promise<Track[]>>();
+
+/**
+ * Fetch genuine local top songs for any country code via iTunes RSS Top Songs feed
+ * and resolve each entry to a playable YouTube Music track.
+ * Avoids Geo-IP bias from the host server's physical location.
+ */
+export async function countryChartTracks(rawCode: string, limit = 14): Promise<Track[]> {
+  const code = normalizeCountry(rawCode);
+  const cacheKey = `${code}:${limit}`;
+  const cached = chartCache.get(cacheKey);
+  if (cached) return cached;
+
+  const pending = chartInflight.get(cacheKey);
+  if (pending) return pending;
+
+  const task = (async () => {
+    try {
+      const res = await fetch(
+        `https://itunes.apple.com/${code.toLowerCase()}/rss/topsongs/limit=${Math.min(Math.max(limit + 2, 10), 25)}/json`,
+        {
+          headers: { "User-Agent": UA, Accept: "application/json" },
+          signal: AbortSignal.timeout(5_000),
+        },
+      );
+      if (!res.ok) return [];
+      const data: any = await res.json().catch(() => null);
+      const entries: any[] = Array.isArray(data?.feed?.entry) ? data.feed.entry : [];
+      if (!entries.length) return [];
+
+      const pairs = entries
+        .map((e) => {
+          const title = String(e?.["im:name"]?.label || "").trim();
+          const artist = String(e?.["im:artist"]?.label || "").trim();
+          return title && artist ? { title, artist } : null;
+        })
+        .filter((p): p is { title: string; artist: string } => p !== null)
+        .slice(0, limit + 2);
+
+      const resolved = await Promise.all(
+        pairs.map(({ title, artist }) =>
+          searchTracks(`${title} ${artist}`, 1, code)
+            .then((list) => list[0] ?? null)
+            .catch(() => null),
+        ),
+      );
+
+      const tracks = dedupe(resolved.filter((t): t is Track => t !== null)).slice(0, limit);
+      if (tracks.length) chartCache.set(cacheKey, tracks, CHART_TTL);
+      return tracks;
+    } catch {
+      return [];
+    }
+  })();
+
+  chartInflight.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    chartInflight.delete(cacheKey);
+  }
+}
+
+export function shelvesForCountry(rawCode: string): { key: string; title: string; query: string }[] {
+  const code = normalizeCountry(rawCode);
+  if (code === "IN") return HOME_SHELVES;
+
+  const countryName = countryDisplayName(code);
+  const year = new Date().getFullYear();
+  return [
+    { key: "trending", title: `Trending Now · ${countryName}`, query: `Top Pop Rock Songs ${year}` },
+    { key: "pop", title: "Pop & Radio Hits", query: "Billie Eilish Sabrina Carpenter The Weeknd hits" },
+    { key: "hiphop", title: "Hip-Hop & R&B Rotation", query: "Kendrick Lamar SZA Drake Travis Scott hits" },
+    { key: "dance", title: "Dance & Electronic Pulse", query: "Calvin Harris Dua Lipa Fred again hits" },
+    { key: "indie", title: "Indie & Alternative", query: "Arctic Monkeys Tame Impala Lana Del Rey" },
+    { key: "lofi", title: "Chill & Lo-Fi Beats", query: "lofi study chill beats" },
+    { key: "classics", title: "All-Time Classics", query: "Coldplay Queen Fleetwood Mac hits" },
+  ];
+}

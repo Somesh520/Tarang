@@ -11,12 +11,12 @@ import { LyricsStage } from "@/components/LyricsStage";
 import { ModalsAndOverlays } from "@/components/ModalsAndOverlays";
 
 function TarangShell() {
-  const { mainRef, setScrolled, closePopover, setSidebarOpen } = useTarang();
+  const { mainRef, setScrolled, closePopover, setSidebarOpen, sidebarCollapsed } = useTarang();
 
   return (
     <>
       <div
-        className="app"
+        className={`app${sidebarCollapsed ? " sidebar-collapsed" : ""}`}
         id="app"
         onClick={(e) => {
           const target = e.target as HTMLElement;

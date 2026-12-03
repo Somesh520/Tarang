@@ -37,6 +37,44 @@ export const HOME_QUICK = [
   "English pop",
 ];
 
+const LAST_PLAYED_KEY = "tarang.last.v1";
+
+function saveLastPlayback(track: Track | null, position: number) {
+  if (typeof window === "undefined" || !track?.id) return;
+  try {
+    localStorage.setItem(
+      LAST_PLAYED_KEY,
+      JSON.stringify({
+        track,
+        position: Number.isFinite(position) && position > 0 ? Math.floor(position) : 0,
+        savedAt: Date.now(),
+      }),
+    );
+  } catch {
+    /* private mode */
+  }
+}
+
+function loadLastPlayback(
+  fallbackRecents: Track[] = [],
+  fallbackJournal: Track[] = [],
+): { track: Track | null; position: number } {
+  if (typeof window === "undefined") return { track: null, position: 0 };
+  try {
+    const raw = JSON.parse(localStorage.getItem(LAST_PLAYED_KEY) || "null");
+    if (raw?.track?.id) {
+      return {
+        track: raw.track as Track,
+        position: Math.max(0, Number(raw.position) || 0),
+      };
+    }
+  } catch {
+    /* ignore */
+  }
+  const fallback = fallbackRecents[0] || fallbackJournal[0] || null;
+  return { track: fallback, position: 0 };
+}
+
 interface PopoverState {
   open: boolean;
   track: Track | null;
@@ -48,7 +86,7 @@ type ModalState =
   | { type: "none" }
   | { type: "new-playlist"; track: Track | null }
   | { type: "add-to-playlist"; track: Track }
-  | { type: "jam" }
+  | { type: "jam"; prefillCode?: string }
   | { type: "install-help" };
 
 interface JamClientState {
@@ -79,6 +117,8 @@ interface TarangContextValue {
   searchError: string | null;
   sidebarOpen: boolean;
   setSidebarOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  sidebarCollapsed: boolean;
+  setSidebarCollapsed: React.Dispatch<React.SetStateAction<boolean>>;
   scrolled: boolean;
   setScrolled: (v: boolean) => void;
   mainRef: React.RefObject<HTMLElement | null>;
@@ -87,6 +127,8 @@ interface TarangContextValue {
   // Presence & Install
   presenceText: string;
   presenceState: string;
+  regionCode: string;
+  regionName: string;
   installVisible: boolean;
   handleInstallClick: () => void;
 
@@ -143,7 +185,7 @@ interface TarangContextValue {
   modal: ModalState;
   openNewPlaylistModal: (track?: Track | null) => void;
   openAddToPlaylistModal: (track: Track) => void;
-  openJamModal: () => void;
+  openJamModal: (prefillCode?: string) => void;
   closeModal: () => void;
   toasts: ToastItem[];
   toast: (message: string, kind?: ToastItem["kind"], persist?: boolean) => () => void;
@@ -190,10 +232,13 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [scrolled, setScrolled] = useState(false);
 
   const [presenceText, setPresenceText] = useState("Connecting…");
   const [presenceState, setPresenceState] = useState("connecting");
+  const [regionCode, setRegionCode] = useState("");
+  const [regionName, setRegionName] = useState("");
   const [installVisible, setInstallVisible] = useState(true);
 
   const [current, setCurrent] = useState<Track | null>(null);
@@ -233,6 +278,12 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   }));
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const transitioningAudioRef = useRef(false);
+  const lastMediaPosUpdateRef = useRef(0);
+  const preloadedNextRef = useRef<{ id: string; blobUrl: string } | null>(null);
+  const preloadStartedIdRef = useRef<string | null>(null);
+  const preloadAbortRef = useRef<AbortController | null>(null);
+  const upcomingTrackRef = useRef<Track | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const installPromptRef = useRef<any>(null);
@@ -257,6 +308,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const queueRef = useRef<Track[]>([]);
   const advancingRef = useRef(false);
   const advanceTokenRef = useRef(0);
+  const consecutiveErrorsRef = useRef(0);
   const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchQueryRef = useRef("");
   const loadedLyricsIdRef = useRef<string | null>(null);
@@ -265,6 +317,9 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const lyricsTimingsRef = useRef<LyricWordTiming[][]>([]);
   const activeLyricRef = useRef(-1);
   const activeWordRef = useRef(-1);
+  const restorePosRef = useRef(0);
+  const pendingResumePosRef = useRef<number | null>(null);
+  const lastSavedPosAtRef = useRef(0);
 
   const jamRef = useRef({
     active: false,
@@ -356,6 +411,21 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     storeRef.current = loaded;
     setStore(loaded);
 
+    const { track: lastTrack, position: lastPos } = loadLastPlayback(loaded.recents, loaded.journal);
+    if (lastTrack?.id && !currentRef.current) {
+      const restored: Track = { ...lastTrack, thumbnail: upgradeThumbnail(lastTrack.thumbnail) };
+      currentRef.current = restored;
+      setCurrent(restored);
+      const dur = restored.duration || 0;
+      setDuration(dur);
+      const clampedPos = dur > 3 ? Math.min(lastPos, dur - 2) : 0;
+      restorePosRef.current = clampedPos;
+      setCurrentTime(clampedPos);
+      const savedOffset = Number(loaded.lyricOffsets?.[restored.id]) || 0;
+      lyricOffsetRef.current = savedOffset;
+      setLyricOffsetState(savedOffset);
+    }
+
     const cid = getOrCreateStorageId("tarang.jam.client");
     jamRef.current.clientId = cid;
     try {
@@ -407,10 +477,14 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       if (pending) return;
       pending = true;
       try {
-        const data = await apiPost<{ activeVisitors: number }>("/api/presence", { id: visitorId });
+        const data = await apiPost<{ activeVisitors: number; country?: string; countryName?: string }>("/api/presence", {
+          id: visitorId,
+        });
         const count = Number(data?.activeVisitors) || 1;
         setPresenceText(`${count} online`);
         setPresenceState("live");
+        if (typeof data?.country === "string" && data.country) setRegionCode(data.country);
+        if (typeof data?.countryName === "string" && data.countryName) setRegionName(data.countryName);
       } catch {
         setPresenceText("Online count unavailable");
         setPresenceState("unavailable");
@@ -781,15 +855,66 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     [fetchRecommendations],
   );
 
+  const prewarmTrackOnServer = useCallback((track: Track | null | undefined) => {
+    if (!track?.id) return;
+    upcomingTrackRef.current = track;
+    fetch(`/api/track?id=${encodeURIComponent(track.id)}`).catch(() => {});
+  }, []);
+
+  const clearPreloadedAudio = useCallback((keepId?: string) => {
+    const existing = preloadedNextRef.current;
+    if (existing && existing.id !== keepId) {
+      URL.revokeObjectURL(existing.blobUrl);
+      preloadedNextRef.current = null;
+    }
+    if (preloadAbortRef.current && preloadStartedIdRef.current !== keepId) {
+      preloadAbortRef.current.abort();
+      preloadAbortRef.current = null;
+      preloadStartedIdRef.current = null;
+    }
+  }, []);
+
+  const preloadUpcomingAudio = useCallback(
+    (track: Track | null | undefined) => {
+      if (!track?.id) return;
+      if (preloadedNextRef.current?.id === track.id || preloadStartedIdRef.current === track.id) return;
+      clearPreloadedAudio(track.id);
+      const ac = new AbortController();
+      preloadAbortRef.current = ac;
+      preloadStartedIdRef.current = track.id;
+      const targetId = track.id;
+      fetch(`/api/stream?id=${encodeURIComponent(targetId)}&prefetch=1`, { signal: ac.signal })
+        .then(async (res) => {
+          if (!res.ok) return null;
+          const blob = await res.blob();
+          if (ac.signal.aborted || !blob.size) return null;
+          const blobUrl = URL.createObjectURL(blob);
+          if (preloadedNextRef.current && preloadedNextRef.current.id !== targetId) {
+            URL.revokeObjectURL(preloadedNextRef.current.blobUrl);
+          }
+          preloadedNextRef.current = { id: targetId, blobUrl };
+          return blobUrl;
+        })
+        .catch(() => null);
+    },
+    [clearPreloadedAudio],
+  );
+
   const prepareNextRecommendation = useCallback(
     (seed: Track) => {
       const token = ++recTokenRef.current;
       recSeedIdRef.current = seed.id;
       recPromiseRef.current = findNextRecommendation(seed)
-        .then((track) => (token === recTokenRef.current && currentRef.current?.id === seed.id ? track : null))
+        .then((track) => {
+          if (token === recTokenRef.current && currentRef.current?.id === seed.id) {
+            prewarmTrackOnServer(track);
+            return track;
+          }
+          return null;
+        })
         .catch(() => null);
     },
-    [findNextRecommendation],
+    [findNextRecommendation, prewarmTrackOnServer],
   );
 
   const finalizeSession = useCallback(() => {
@@ -821,11 +946,27 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
 
   const nextTrackRef = useRef<(auto?: boolean, skipRepeat?: boolean) => Promise<void>>(async () => {});
 
+  const beginTransitionBridge = useCallback(() => {
+    transitioningAudioRef.current = true;
+    if ("mediaSession" in navigator) {
+      try {
+        navigator.mediaSession.playbackState = "playing";
+      } catch {
+        /* ignore */
+      }
+    }
+  }, []);
+
+  const endTransitionBridge = useCallback(() => {
+    transitioningAudioRef.current = false;
+  }, []);
+
   const startTrack = useCallback(
     async (
       track: Track,
       fromRecommendation = false,
       jamOpts: { fromJam?: boolean; jamPlaying?: boolean; jamPos?: number } | null = null,
+      resumePos?: number,
     ) => {
       const audio = audioRef.current;
       if (!track || !audio) return;
@@ -839,11 +980,21 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       currentRef.current = cleanTrack;
       setCurrent(cleanTrack);
       setLoadingTrack(true);
-      setCurrentTime(0);
+      const initPos = !jamOpts?.fromJam && resumePos && resumePos > 1 ? resumePos : 0;
+      restorePosRef.current = 0;
+      pendingResumePosRef.current = initPos > 0 ? initPos : null;
+      setCurrentTime(initPos);
       setDuration(cleanTrack.duration || 0);
       setBufferedPct(0);
+      saveLastPlayback(cleanTrack, initPos);
 
-      prepareNextRecommendation(cleanTrack);
+      const activeList = activeListRef.current;
+      if (activeList && activeList.tracks.length > 1) {
+        const upcoming = activeList.tracks[(activeList.index + 1) % activeList.tracks.length];
+        if (upcoming && upcoming.id !== cleanTrack.id) prewarmTrackOnServer(upcoming);
+      } else {
+        prepareNextRecommendation(cleanTrack);
+      }
       if (lyricsOpenRef.current) {
         void loadLyricsForTrack(cleanTrack);
       }
@@ -873,10 +1024,37 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         j.needsFirstSync = false;
       }
 
-      audio.src = `/api/stream?id=${encodeURIComponent(cleanTrack.id)}`;
-      audio.load();
+      const jamCuePaused = Boolean(jamOpts?.fromJam && jamOpts.jamPlaying === false);
+      if (!jamCuePaused) beginTransitionBridge();
+
+      // Pre-set MediaSession metadata immediately so Android lockscreen updates seamlessly without dropping notification
+      if ("mediaSession" in navigator) {
+        try {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: cleanTrack.title,
+            artist: cleanTrack.artist,
+            album: "Tarang",
+            artwork: [{ src: cleanTrack.thumbnail, sizes: "512x512", type: "image/jpeg" }],
+          });
+          if (!jamCuePaused) navigator.mediaSession.playbackState = "playing";
+        } catch {
+          /* ignore */
+        }
+      }
+
+      const preloaded = preloadedNextRef.current;
+      const streamUrl =
+        preloaded && preloaded.id === cleanTrack.id
+          ? preloaded.blobUrl
+          : `/api/stream?id=${encodeURIComponent(cleanTrack.id)}`;
+      if (preloaded && preloaded.id !== cleanTrack.id) {
+        clearPreloadedAudio(cleanTrack.id);
+      }
+
+      audio.src = streamUrl;
       try {
-        if (jamOpts?.fromJam && jamOpts.jamPlaying === false) {
+        if (jamCuePaused) {
+          endTransitionBridge();
           j.applyingRemote = true;
           audio.pause();
           setTimeout(() => {
@@ -884,6 +1062,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           }, 150);
         } else {
           await audio.play();
+          consecutiveErrorsRef.current = 0;
           taste.record("play", cleanTrack);
           sessionRef.current = { track: cleanTrack, startedAt: Date.now() };
           rememberRecent(cleanTrack);
@@ -894,17 +1073,45 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (err: any) {
         if (err && err.name === "NotAllowedError" && j.active) {
+          endTransitionBridge();
           j.needsGesture = true;
           syncJamSnapshot();
           toast("Tap “Tap to sync audio” to listen with the Jam", "ok");
-        } else if (err && err.name !== "AbortError" && err.name !== "NotAllowedError") {
-          toast("Couldn't start playback.", "err");
+        } else if (err && err.name !== "AbortError") {
+          // Retry once quickly on mobile lockscreen transitions before skipping cleanly
+          try {
+            await new Promise((r) => setTimeout(r, 350));
+            if (currentRef.current?.id === cleanTrack.id) {
+              await audio.play();
+              consecutiveErrorsRef.current = 0;
+            }
+          } catch {
+            endTransitionBridge();
+            if (err.name !== "NotAllowedError" && consecutiveErrorsRef.current < 3) {
+              consecutiveErrorsRef.current += 1;
+              void nextTrackRef.current(true, true);
+            } else {
+              toast("Couldn't start playback.", "err");
+            }
+          }
         }
       } finally {
         j.switchingTrack = false;
       }
     },
-    [broadcastJamUpdate, finalizeSession, loadLyricsForTrack, prepareNextRecommendation, rememberRecent, syncJamSnapshot, toast],
+    [
+      beginTransitionBridge,
+      broadcastJamUpdate,
+      clearPreloadedAudio,
+      endTransitionBridge,
+      finalizeSession,
+      loadLyricsForTrack,
+      prepareNextRecommendation,
+      prewarmTrackOnServer,
+      rememberRecent,
+      syncJamSnapshot,
+      toast,
+    ],
   );
 
   const nextTrack = useCallback(
@@ -918,6 +1125,8 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         audio.play().catch(() => {});
         return;
       }
+
+      beginTransitionBridge();
 
       const activeList = activeListRef.current;
       if (activeList && activeList.tracks.length) {
@@ -951,7 +1160,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       try {
         if (recSeedIdRef.current !== seed.id) prepareNextRecommendation(seed);
         const requestToken = recTokenRef.current;
-        const next = await recPromiseRef.current;
+        let next = await recPromiseRef.current;
         if (
           currentRef.current?.id !== seed.id ||
           recTokenRef.current !== requestToken ||
@@ -960,6 +1169,12 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         if (!next) {
+          // Local fallback so background lockscreen playback keeps rolling even if /api/related blips
+          const localPool = memoryTracks().filter((t) => t?.id && t.id !== seed.id);
+          next = localPool[0] ?? null;
+        }
+        if (!next) {
+          endTransitionBridge();
           toast("No new recommendation found. Try Next again.", "err");
           return;
         }
@@ -968,7 +1183,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         if (advanceTokenRef.current === requestId) advancingRef.current = false;
       }
     },
-    [prepareNextRecommendation, startTrack, toast],
+    [beginTransitionBridge, endTransitionBridge, memoryTracks, prepareNextRecommendation, startTrack, toast],
   );
   nextTrackRef.current = nextTrack;
 
@@ -1027,6 +1242,11 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const togglePlay = useCallback(() => {
     const audio = audioRef.current;
     if (!audio || !currentRef.current) return;
+    if (!audio.getAttribute("src")) {
+      const resumeAt = restorePosRef.current > 1 ? restorePosRef.current : undefined;
+      void startTrack(currentRef.current, false, null, resumeAt);
+      return;
+    }
     const j = jamRef.current;
     if (audio.paused) {
       audio.play().catch(() => {});
@@ -1035,13 +1255,14 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         void broadcastJamUpdate("play", { playing: true, position: audio.currentTime || 0 });
       }
     } else {
+      endTransitionBridge();
       audio.pause();
       if (j.active) {
         j.cueTrackId = null;
         void broadcastJamUpdate("pause", { playing: false, position: audio.currentTime || 0 });
       }
     }
-  }, [broadcastJamUpdate]);
+  }, [broadcastJamUpdate, endTransitionBridge, startTrack]);
 
   const seekToRatio = useCallback((ratio: number) => {
     const audio = audioRef.current;
@@ -1049,6 +1270,12 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : currentRef.current?.duration || 0;
     if (!dur) return;
     const target = Math.max(0, Math.min(1, ratio)) * dur;
+    if (!audio.getAttribute("src")) {
+      restorePosRef.current = target;
+      setCurrentTime(target);
+      if (currentRef.current) saveLastPlayback(currentRef.current, target);
+      return;
+    }
     audio.currentTime = target;
     setCurrentTime(target);
   }, []);
@@ -1063,12 +1290,16 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       const audio = audioRef.current;
       if (!audio) return;
       const t = Math.max(0, seconds);
+      if (!audio.getAttribute("src") && currentRef.current) {
+        void startTrack(currentRef.current, false, null, t);
+        return;
+      }
       audio.currentTime = t;
       setCurrentTime(t);
       if (audio.paused) audio.play().catch(() => {});
       broadcastJamSeek(t);
     },
-    [broadcastJamSeek],
+    [broadcastJamSeek, startTrack],
   );
 
   // Jam state application & SSE
@@ -1281,7 +1512,10 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       params.delete("jam");
       const clean = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}${window.location.hash}`;
       window.history.replaceState(null, "", clean);
-      joinJam(urlCode).catch((err: any) => toast(err.message || "Jam link expired", "err"));
+      const cleanCode = String(urlCode || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
+      if (cleanCode.length >= 4) {
+        setModal({ type: "jam", prefillCode: cleanCode });
+      }
       return;
     }
     try {
@@ -1294,7 +1528,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     }
   }, [hydrated, joinJam, saveJamSession, toast]);
 
-  // Create & wire <audio> element once
+  // Create & wire single <audio> element once + pre-buffer next track Blob for zero-gap screen-off playback
   useEffect(() => {
     const audio = new Audio();
     audio.preload = "auto";
@@ -1302,11 +1536,39 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     audio.muted = storeRef.current.muted;
     audioRef.current = audio;
 
+    const syncMediaPosition = (dur: number, cur: number) => {
+      if (!("mediaSession" in navigator) || typeof navigator.mediaSession.setPositionState !== "function") return;
+      if (!Number.isFinite(dur) || dur <= 0 || !Number.isFinite(cur) || cur < 0) return;
+      try {
+        navigator.mediaSession.setPositionState({
+          duration: dur,
+          playbackRate: audio.playbackRate || 1,
+          position: Math.min(cur, dur),
+        });
+      } catch {
+        /* ignore */
+      }
+    };
+
     const updateProgress = () => {
       const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : currentRef.current?.duration || 0;
       const cur = Math.min(audio.currentTime || 0, dur || audio.currentTime || 0);
       setCurrentTime(cur);
       setDuration(dur);
+      if (currentRef.current && audio.getAttribute("src") && !audio.paused) {
+        if ((cur >= 10 || (dur > 0 && cur >= dur * 0.4)) && upcomingTrackRef.current) {
+          preloadUpcomingAudio(upcomingTrackRef.current);
+        }
+        const now = Date.now();
+        if (now - lastMediaPosUpdateRef.current >= 2500) {
+          lastMediaPosUpdateRef.current = now;
+          syncMediaPosition(dur, cur);
+        }
+        if (now - lastSavedPosAtRef.current >= 4500) {
+          lastSavedPosAtRef.current = now;
+          saveLastPlayback(currentRef.current, cur);
+        }
+      }
       if (audio.buffered.length && dur) {
         const end = audio.buffered.end(audio.buffered.length - 1);
         setBufferedPct(Math.min(100, (end / dur) * 100));
@@ -1323,7 +1585,16 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         const target = expectedJamPos() + (j.playing ? 0.12 : 0);
         j.pendingSeek = null;
         applyRemoteSeek(target);
+      } else if (pendingResumePosRef.current != null) {
+        const target = pendingResumePosRef.current;
+        pendingResumePosRef.current = null;
+        if (Number.isFinite(target) && target > 0) {
+          const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : currentRef.current?.duration || 0;
+          audio.currentTime = dur > 2 ? Math.min(target, dur - 1.5) : target;
+        }
       }
+      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : currentRef.current?.duration || 0;
+      syncMediaPosition(dur, audio.currentTime || 0);
       updateProgress();
     };
 
@@ -1345,8 +1616,13 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     };
 
     const onPause = () => {
+      // Ignore intermediate browser pause events fired while switching tracks or transitioning on track end
+      if (transitioningAudioRef.current || audio.ended) return;
       setIsPlaying(false);
       if (audio.playbackRate !== 1) audio.playbackRate = 1;
+      if (currentRef.current && audio.getAttribute("src")) {
+        saveLastPlayback(currentRef.current, audio.currentTime || 0);
+      }
       if ("mediaSession" in navigator) {
         try {
           navigator.mediaSession.playbackState = "paused";
@@ -1357,9 +1633,13 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     };
 
     const onPlaying = () => {
+      consecutiveErrorsRef.current = 0;
+      endTransitionBridge();
       if (watchdogRef.current) clearTimeout(watchdogRef.current);
       setLoadingTrack(false);
       setIsPlaying(true);
+      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : currentRef.current?.duration || 0;
+      syncMediaPosition(dur, audio.currentTime || 0);
       const j = jamRef.current;
       if (j.active && currentRef.current?.id === j.track?.id) {
         if (j.cueTrackId === currentRef.current?.id) {
@@ -1379,6 +1659,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       }
       const j = jamRef.current;
       if (j.active && j.hostId && j.hostId !== j.clientId) return;
+      beginTransitionBridge();
       void nextTrackRef.current(true);
     };
 
@@ -1386,12 +1667,23 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       if (watchdogRef.current) clearTimeout(watchdogRef.current);
       setLoadingTrack(false);
       const track = currentRef.current;
-      if (!track) return;
+      if (!track) {
+        endTransitionBridge();
+        return;
+      }
       const j = jamRef.current;
       if (j.active && j.hostId && j.hostId !== j.clientId) {
+        endTransitionBridge();
         toast("Couldn't stream Jam track on this device.", "err");
         return;
       }
+      consecutiveErrorsRef.current += 1;
+      if (consecutiveErrorsRef.current > 4) {
+        endTransitionBridge();
+        toast("Playback paused after repeated network errors.", "err");
+        return;
+      }
+      beginTransitionBridge();
       toast("Couldn't play this track. Skipping.", "err");
       void nextTrackRef.current(true, true);
     };
@@ -1406,6 +1698,8 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     audio.addEventListener("error", onError);
 
     return () => {
+      endTransitionBridge();
+      clearPreloadedAudio();
       audio.pause();
       audio.src = "";
       audio.removeEventListener("loadedmetadata", onLoadedMetadata);
@@ -1417,7 +1711,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       audio.removeEventListener("ended", onEnded);
       audio.removeEventListener("error", onError);
     };
-  }, [applyRemoteSeek, broadcastJamUpdate, expectedJamPos, syncJamPlayback, syncJamSnapshot, toast]);
+  }, [applyRemoteSeek, beginTransitionBridge, broadcastJamUpdate, clearPreloadedAudio, endTransitionBridge, expectedJamPos, preloadUpcomingAudio, syncJamPlayback, syncJamSnapshot, toast]);
 
   // Update MediaSession metadata when track changes
   useEffect(() => {
@@ -1841,12 +2135,16 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       searchError,
       sidebarOpen,
       setSidebarOpen,
+      sidebarCollapsed,
+      setSidebarCollapsed,
       scrolled,
       setScrolled,
       mainRef,
       searchInputRef,
       presenceText,
       presenceState,
+      regionCode,
+      regionName,
       installVisible,
       handleInstallClick,
       current,
@@ -1895,7 +2193,8 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       modal,
       openNewPlaylistModal: (track = null) => setModal({ type: "new-playlist", track }),
       openAddToPlaylistModal: (track) => setModal({ type: "add-to-playlist", track }),
-      openJamModal: () => setModal({ type: "jam" }),
+      openJamModal: (prefillCode) =>
+        setModal({ type: "jam", ...(typeof prefillCode === "string" && prefillCode ? { prefillCode } : {}) }),
       closeModal: () => setModal({ type: "none" }),
       toasts,
       toast,
@@ -1917,9 +2216,12 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       searchLoading,
       searchError,
       sidebarOpen,
+      sidebarCollapsed,
       scrolled,
       presenceText,
       presenceState,
+      regionCode,
+      regionName,
       installVisible,
       handleInstallClick,
       current,

@@ -112,8 +112,27 @@ const FAILURE_TTL = 45_000;
 const inflight = new Map<string, Promise<Resolved>>();
 
 const MAX_CONCURRENT = 3;
+const GLOBAL_RESOLVE_PER_MIN = Number(process.env.YT_GLOBAL_RPM) || 28;
+const GLOBAL_RESOLVE_PER_HOUR = Number(process.env.YT_GLOBAL_RPH) || 260;
+const globalMinHits: number[] = [];
+const globalHourHits: number[] = [];
 let active = 0;
 const waiting: Array<() => void> = [];
+
+function checkGlobalResolveBudget(): void {
+  const now = Date.now();
+  while (globalMinHits.length && now - globalMinHits[0] >= 60_000) globalMinHits.shift();
+  while (globalHourHits.length && now - globalHourHits[0] >= 3_600_000) globalHourHits.shift();
+
+  if (globalMinHits.length >= GLOBAL_RESOLVE_PER_MIN || globalHourHits.length >= GLOBAL_RESOLVE_PER_HOUR) {
+    throw new ResolveError(
+      "RATE_LIMITED",
+      "Server is busy resolving tracks right now. Please try again in a few seconds.",
+    );
+  }
+  globalMinHits.push(now);
+  globalHourHits.push(now);
+}
 
 async function acquire(): Promise<() => void> {
   if (active >= MAX_CONCURRENT) await new Promise<void>((resolve) => waiting.push(resolve));
@@ -387,6 +406,10 @@ async function doResolve(videoId: string, quality: Quality): Promise<Resolved> {
   return doResolveYtDlp(videoId, quality);
 }
 
+export function isTrackCached(videoId: string, quality: Quality = "hifi"): boolean {
+  return Boolean(urlCache.get(`${videoId}:${quality}`));
+}
+
 export async function resolve(videoId: string, quality: Quality = "hifi"): Promise<Resolved> {
   const key = `${videoId}:${quality}`;
   const cached = urlCache.get(key);
@@ -397,6 +420,8 @@ export async function resolve(videoId: string, quality: Quality = "hifi"): Promi
 
   const pending = inflight.get(key);
   if (pending) return pending;
+
+  checkGlobalResolveBudget();
 
   const task = (async () => {
     const release = await acquire();

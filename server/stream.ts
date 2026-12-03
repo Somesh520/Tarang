@@ -7,38 +7,279 @@ export function parseQuality(raw: string | null): Quality {
   return QUALITIES.has(value) ? value : "hifi";
 }
 
+const HEAD_BYTES = 256 * 1024; // ~12-16s instant audio head per track
+const MAX_CACHE_BYTES = 24 * 1024 * 1024; // 24 MB safe LRU budget on tablet
+const BROWSER_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+interface CachedHead {
+  url: string;
+  mime: string;
+  itag: string;
+  bitrateKbps: number;
+  totalBytes: number;
+  head: Uint8Array;
+  expiresAt: number;
+}
+
+const headCache = new Map<string, CachedHead>();
+let headCacheTotalBytes = 0;
+const inflightPrewarm = new Map<string, Promise<boolean>>();
+
+function getCachedHead(key: string): CachedHead | null {
+  const entry = headCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    deleteCachedHead(key);
+    return null;
+  }
+  // Refresh LRU order cleanly
+  headCache.delete(key);
+  headCache.set(key, entry);
+  return entry;
+}
+
+function deleteCachedHead(key: string): void {
+  const existing = headCache.get(key);
+  if (!existing) return;
+  headCache.delete(key);
+  headCacheTotalBytes = Math.max(0, headCacheTotalBytes - existing.head.byteLength);
+}
+
+function setCachedHead(key: string, entry: CachedHead): void {
+  if (!entry.head.byteLength || entry.totalBytes <= 0) return;
+  deleteCachedHead(key);
+  while (headCacheTotalBytes + entry.head.byteLength > MAX_CACHE_BYTES && headCache.size > 0) {
+    const oldestKey = headCache.keys().next().value;
+    if (!oldestKey) break;
+    deleteCachedHead(oldestKey);
+  }
+  headCache.set(key, entry);
+  headCacheTotalBytes += entry.head.byteLength;
+}
+
+export function clearAudioHeadCache(videoId?: string): void {
+  if (!videoId) {
+    headCache.clear();
+    headCacheTotalBytes = 0;
+    return;
+  }
+  for (const q of QUALITIES) deleteCachedHead(`${videoId}:${q}`);
+}
+
+export function audioHeadCacheStats() {
+  return { tracks: headCache.size, bytes: headCacheTotalBytes };
+}
+
+function parseRangeHeader(raw: string | null): { hasRange: boolean; start: number; end: number | null } {
+  if (!raw) return { hasRange: false, start: 0, end: null };
+  const m = raw.trim().match(/^bytes=(\d+)-(\d*)$/i);
+  if (!m) return { hasRange: false, start: 0, end: null };
+  const start = Number(m[1]);
+  const end = m[2] ? Number(m[2]) : null;
+  if (!Number.isFinite(start) || start < 0 || (end !== null && (!Number.isFinite(end) || end < start))) {
+    return { hasRange: false, start: 0, end: null };
+  }
+  return { hasRange: true, start, end };
+}
+
+function parseTotalBytes(upstream: Response): number {
+  const cr = upstream.headers.get("content-range");
+  if (cr) {
+    const slash = cr.lastIndexOf("/");
+    if (slash !== -1) {
+      const n = Number(cr.slice(slash + 1).trim());
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  if (upstream.status === 200) {
+    const cl = Number(upstream.headers.get("content-length") || 0);
+    if (Number.isFinite(cl) && cl > 0) return cl;
+  }
+  return 0;
+}
+
+function concatHeadChunks(chunks: Uint8Array[], totalLen: number): Uint8Array {
+  const out = new Uint8Array(Math.min(totalLen, HEAD_BYTES));
+  let offset = 0;
+  for (const ch of chunks) {
+    if (offset >= out.length) break;
+    const take = Math.min(ch.length, out.length - offset);
+    out.set(ch.subarray(0, take), offset);
+    offset += take;
+  }
+  return out;
+}
+
+function serveFromHeadCache(
+  cached: CachedHead,
+  reqRange: { hasRange: boolean; start: number; end: number | null },
+  videoId: string,
+  quality: Quality,
+): Response | null {
+  if (reqRange.start >= cached.head.length) return null;
+
+  const effectiveEnd =
+    reqRange.end !== null
+      ? Math.min(reqRange.end, cached.totalBytes - 1)
+      : cached.totalBytes - 1;
+
+  // 1) Entire requested range sits inside cached 256KB RAM head -> zero upstream fetch!
+  if (reqRange.hasRange && effectiveEnd < cached.head.length) {
+    const slice = cached.head.subarray(reqRange.start, effectiveEnd + 1);
+    return new Response(slice as unknown as BodyInit, {
+      status: 206,
+      headers: {
+        "Content-Type": cached.mime,
+        "Accept-Ranges": "bytes",
+        "Content-Range": `bytes ${reqRange.start}-${effectiveEnd}/${cached.totalBytes}`,
+        "Content-Length": String(slice.byteLength),
+        "Cache-Control": "private, max-age=0, no-store",
+        "X-Audio-Itag": cached.itag,
+        "X-Audio-Bitrate": String(cached.bitrateKbps),
+        "X-Tarang-Cache": "HIT-RAM",
+      },
+    });
+  }
+
+  // 2) Initial open-ended play (Range: bytes=0- or un-ranged) -> emit RAM head immediately, pipe tail seamlessly
+  if (reqRange.start === 0) {
+    const headChunk = cached.head;
+    const tailStart = headChunk.length;
+    const tailLength = Math.max(0, effectiveEnd - reqRange.start + 1);
+    const out = new Headers({
+      "Content-Type": cached.mime,
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "private, max-age=0, no-store",
+      "X-Audio-Itag": cached.itag,
+      "X-Audio-Bitrate": String(cached.bitrateKbps),
+      "X-Tarang-Cache": "HIT-RAM-PIPE",
+    });
+    if (tailLength > 0) out.set("Content-Length", String(tailLength));
+    if (reqRange.hasRange) {
+      out.set("Content-Range", `bytes 0-${effectiveEnd}/${cached.totalBytes}`);
+    }
+
+    if (tailStart > effectiveEnd) {
+      return new Response(headChunk.subarray(0, effectiveEnd + 1) as unknown as BodyInit, {
+        status: reqRange.hasRange ? 206 : 200,
+        headers: out,
+      });
+    }
+
+    const abort = new AbortController();
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(headChunk);
+        try {
+          let upstreamUrl = cached.url;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const up = await fetch(upstreamUrl, {
+              headers: {
+                "User-Agent": BROWSER_UA,
+                Accept: "*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+                Range: `bytes=${tailStart}-${reqRange.end !== null ? effectiveEnd : ""}`,
+              },
+              redirect: "follow",
+              signal: abort.signal,
+            });
+            if ((up.status === 403 || up.status === 410) && attempt === 0) {
+              invalidate(videoId, quality);
+              const re = await resolve(videoId, quality);
+              upstreamUrl = re.url;
+              continue;
+            }
+            if ((!up.ok && up.status !== 206) || !up.body) {
+              controller.close();
+              return;
+            }
+            const reader = up.body.getReader();
+            while (!cancelled) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value?.byteLength) controller.enqueue(value);
+            }
+            break;
+          }
+        } catch {
+          /* client abort or stream close */
+        } finally {
+          try {
+            controller.close();
+          } catch {
+            /* already closed */
+          }
+        }
+      },
+      cancel() {
+        cancelled = true;
+        abort.abort();
+      },
+    });
+
+    return new Response(stream, {
+      status: reqRange.hasRange ? 206 : 200,
+      headers: out,
+    });
+  }
+
+  return null;
+}
+
 /**
- * Range-aware proxy in front of the resolved media URL.
+ * Range-aware proxy + sub-millisecond RAM audio head cache.
  *
- * We never hand the googlevideo URL to the browser: it is IP-bound, expires in
- * hours, and carries no CORS headers. The browser talks to us, we talk to the
- * source, and seek works because Range/206 is forwarded verbatim.
+ * The first 256 KB (~12-16s) of recently played and pre-warmed songs stays in
+ * a bounded 24 MB LRU cache in Node RAM so 100 concurrent listeners get audio
+ * frame 0 immediately without waiting on upstream googlevideo handshakes.
  */
 export async function streamAudio(req: Request, videoId: string, quality: Quality): Promise<Response> {
-  const range = req.headers.get("range");
+  const key = `${videoId}:${quality}`;
+  const rawRange = req.headers.get("range");
+  const reqRange = parseRangeHeader(rawRange);
 
+  // Fast path: serve from RAM head cache in <1ms!
+  let cached = getCachedHead(key);
+  if (cached) {
+    const hit = serveFromHeadCache(cached, reqRange, videoId, quality);
+    if (hit) return hit;
+  }
+
+  // Coalesce concurrent cold starts (e.g. 100 users clicking the same new song) into 1 upstream head fetch.
+  if (!cached && reqRange.start === 0) {
+    await prewarmTrackHead(videoId, quality);
+    cached = getCachedHead(key);
+    if (cached) {
+      const hit = serveFromHeadCache(cached, reqRange, videoId, quality);
+      if (hit) return hit;
+    }
+  }
+
+  // Standard upstream proxy path (also captures first 256KB on start === 0 into RAM cache)
   for (let attempt = 0; attempt < 2; attempt++) {
     const resolved = await resolve(videoId, quality);
 
     const headers: Record<string, string> = {
-      "User-Agent":
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "User-Agent": BROWSER_UA,
       Accept: "*/*",
       "Accept-Language": "en-US,en;q=0.9",
     };
-    if (range) headers.Range = range;
+    if (rawRange) headers.Range = rawRange;
 
-    // No timeout here: it would abort the response body mid-playback.
-    const upstream = await fetch(resolved.url, { headers, redirect: "follow" });
+    const abort = new AbortController();
+    const upstream = await fetch(resolved.url, { headers, redirect: "follow", signal: abort.signal });
 
     if (upstream.status === 403 || upstream.status === 410) {
-      // Signed URL died earlier than advertised — drop it and re-resolve once.
       invalidate(videoId, quality);
+      deleteCachedHead(key);
       if (attempt === 0) continue;
     }
 
     if (!upstream.ok && upstream.status !== 206) {
       invalidate(videoId, quality);
+      deleteCachedHead(key);
       return new Response(
         JSON.stringify({
           error: "UPSTREAM_FAILED",
@@ -48,19 +289,90 @@ export async function streamAudio(req: Request, videoId: string, quality: Qualit
       );
     }
 
+    const mime = upstream.headers.get("content-type") || resolved.mime;
+    const totalBytes = parseTotalBytes(upstream);
+
     const out = new Headers();
-    out.set("Content-Type", upstream.headers.get("content-type") || resolved.mime);
+    out.set("Content-Type", mime);
     out.set("Accept-Ranges", "bytes");
     out.set("Cache-Control", "private, max-age=0, no-store");
     out.set("X-Audio-Itag", resolved.itag);
     out.set("X-Audio-Bitrate", String(resolved.bitrateKbps));
+    out.set("X-Tarang-Cache", "MISS");
 
     const length = upstream.headers.get("content-length");
     const contentRange = upstream.headers.get("content-range");
     if (length) out.set("Content-Length", length);
     if (contentRange) out.set("Content-Range", contentRange);
 
-    return new Response(upstream.body, { status: upstream.status, headers: out });
+    const shouldCaptureHead =
+      reqRange.start === 0 &&
+      totalBytes > 0 &&
+      (reqRange.end === null || reqRange.end + 1 >= Math.min(HEAD_BYTES, totalBytes)) &&
+      upstream.body;
+
+    if (!shouldCaptureHead || !upstream.body) {
+      return new Response(upstream.body, { status: upstream.status, headers: out });
+    }
+
+    const reader = upstream.body.getReader();
+    const capturedChunks: Uint8Array[] = [];
+    let capturedBytes = 0;
+    let saved = false;
+    const targetHeadSize = Math.min(HEAD_BYTES, totalBytes);
+
+    const teeStream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            if (!saved && capturedBytes >= targetHeadSize) {
+              saved = true;
+              setCachedHead(key, {
+                url: resolved.url,
+                mime,
+                itag: resolved.itag,
+                bitrateKbps: resolved.bitrateKbps,
+                totalBytes,
+                head: concatHeadChunks(capturedChunks, targetHeadSize),
+                expiresAt: resolved.expiresAt,
+              });
+            }
+            controller.close();
+            return;
+          }
+          if (value?.byteLength) {
+            if (!saved) {
+              capturedChunks.push(value);
+              capturedBytes += value.byteLength;
+              if (capturedBytes >= targetHeadSize) {
+                saved = true;
+                setCachedHead(key, {
+                  url: resolved.url,
+                  mime,
+                  itag: resolved.itag,
+                  bitrateKbps: resolved.bitrateKbps,
+                  totalBytes,
+                  head: concatHeadChunks(capturedChunks, targetHeadSize),
+                  expiresAt: resolved.expiresAt,
+                });
+                capturedChunks.length = 0;
+              }
+            }
+            controller.enqueue(value);
+          }
+        } catch (err) {
+          controller.error(err);
+        }
+      },
+      cancel() {
+        capturedChunks.length = 0;
+        abort.abort();
+        reader.cancel().catch(() => {});
+      },
+    });
+
+    return new Response(teeStream, { status: upstream.status, headers: out });
   }
 
   return new Response(JSON.stringify({ error: "UPSTREAM_FAILED", message: "Stream unavailable." }), {
@@ -69,7 +381,77 @@ export async function streamAudio(req: Request, videoId: string, quality: Qualit
   });
 }
 
+/**
+ * Quietly resolves and warms the first 256KB audio head of a track into RAM
+ * so users clicking it start playback in ~1ms from server memory.
+ */
+export async function prewarmTrackHead(videoId: string, quality: Quality = "hifi"): Promise<boolean> {
+  const key = `${videoId}:${quality}`;
+  if (getCachedHead(key)) return true;
+  const inflight = inflightPrewarm.get(key);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const resolved = await resolve(videoId, quality);
+        const up = await fetch(resolved.url, {
+          headers: {
+            "User-Agent": BROWSER_UA,
+            Accept: "*/*",
+            Range: `bytes=0-${HEAD_BYTES - 1}`,
+          },
+          redirect: "follow",
+          signal: AbortSignal.timeout(12_000),
+        });
+        if ((up.status === 403 || up.status === 410) && attempt === 0) {
+          invalidate(videoId, quality);
+          continue;
+        }
+        if (!up.ok && up.status !== 206) return false;
+        const totalBytes = parseTotalBytes(up);
+        if (totalBytes <= 0) return false;
+        const buf = new Uint8Array(await up.arrayBuffer());
+        if (!buf.byteLength) return false;
+        setCachedHead(key, {
+          url: resolved.url,
+          mime: up.headers.get("content-type") || resolved.mime,
+          itag: resolved.itag,
+          bitrateKbps: resolved.bitrateKbps,
+          totalBytes,
+          head: buf.byteLength > HEAD_BYTES ? buf.subarray(0, HEAD_BYTES) : buf,
+          expiresAt: resolved.expiresAt,
+        });
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      inflightPrewarm.delete(key);
+    }
+  })();
+
+  inflightPrewarm.set(key, task);
+  return task;
+}
+
 export async function headAudio(videoId: string, quality: Quality): Promise<Response> {
+  const cached = getCachedHead(`${videoId}:${quality}`);
+  if (cached) {
+    return new Response(null, {
+      status: 200,
+      headers: {
+        "Content-Type": cached.mime,
+        "Accept-Ranges": "bytes",
+        "Content-Length": String(cached.totalBytes),
+        "Cache-Control": "no-store",
+        "X-Audio-Itag": cached.itag,
+        "X-Audio-Bitrate": String(cached.bitrateKbps),
+        "X-Tarang-Cache": "HIT-RAM",
+      },
+    });
+  }
   const resolved = await resolve(videoId, quality);
   return new Response(null, {
     status: 200,
