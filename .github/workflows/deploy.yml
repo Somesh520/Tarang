@@ -110,8 +110,22 @@ jobs:
         run: |
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-          printf '%s\n' "$TABLET_SSH_KEY" > ~/.ssh/id_deploy
+          node -e '
+            const fs = require("fs");
+            const raw = (process.env.TABLET_SSH_KEY || "").replace(/\r\n?/g, "\n").trim();
+            const lines = raw.split("\n").map((l) => l.trim()).filter(Boolean);
+            let out = lines.join("\n") + "\n";
+            if (lines.length === 1) {
+              const m = raw.match(/^(-----BEGIN [^-]+-----)\s*(.+?)\s*(-----END [^-]+-----)$/);
+              if (m) {
+                const body = m[2].replace(/\s+/g, "").match(/.{1,70}/g) || [];
+                out = [m[1], ...body, m[3]].join("\n") + "\n";
+              }
+            }
+            fs.writeFileSync(process.env.HOME + "/.ssh/id_deploy", out, { mode: 0o600 });
+          '
           chmod 600 ~/.ssh/id_deploy
+          ssh-keygen -y -f ~/.ssh/id_deploy >/dev/null
           ssh-keyscan -p 8022 -H 100.105.58.30 >> ~/.ssh/known_hosts 2>/dev/null || true
 
       - name: Sync code & .next bundle to tablet and restart PM2
