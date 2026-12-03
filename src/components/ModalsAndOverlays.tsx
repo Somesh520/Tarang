@@ -27,6 +27,7 @@ export function ModalsAndOverlays() {
     dislikeTrack,
     modal,
     openNewPlaylistModal,
+    openDownloadModal,
     closeModal,
     createPlaylist,
     toasts,
@@ -107,12 +108,11 @@ export function ModalsAndOverlays() {
               className="pop-item"
               onClick={() => {
                 closePopover();
-                if (pDl) void removeDownload(pTrack);
-                else void downloadTrack(pTrack);
+                openDownloadModal(pTrack);
               }}
             >
-              {pDl ? <TrashIcon /> : <DownloadIcon />}
-              {pDl ? "Remove from downloads" : "Download for offline play"}
+              <DownloadIcon />
+              {pDl ? "Download options…" : "Download…"}
             </button>
             <button className="pop-item" onClick={() => void startRadio(pTrack)}>
               <RadioIcon />
@@ -265,6 +265,72 @@ export function ModalsAndOverlays() {
                   onClick={() => openNewPlaylistModal(modal.track)}
                 >
                   <PlaylistAddIcon /> Create new playlist
+                </button>
+              </div>
+            </>
+          )}
+
+          {modal.type === "download-choice" && (
+            <>
+              <h3>Download song</h3>
+              <p style={{ marginBottom: 14, color: "var(--text)", fontWeight: 500 }}>
+                “{modal.track.title}”{" "}
+                <span style={{ color: "var(--muted)", fontWeight: 400 }}>· {modal.track.artist}</span>
+              </p>
+              <div className="dl-option-list">
+                <div className="dl-option-card">
+                  <button
+                    className="dl-option-btn"
+                    type="button"
+                    disabled={Boolean(store.downloads[modal.track.id])}
+                    onClick={() => {
+                      const targetTrack = modal.track;
+                      closeModal();
+                      void downloadTrack(targetTrack, "cache");
+                    }}
+                  >
+                    <span className="dl-option-title">Cache Storage</span>
+                    <span className="dl-option-desc">
+                      {store.downloads[modal.track.id]
+                        ? "Saved inside Tarang for offline playback."
+                        : "Save inside Tarang app for instant offline listening."}
+                    </span>
+                  </button>
+                  {store.downloads[modal.track.id] && (
+                    <button
+                      className="btn dl-remove-btn"
+                      type="button"
+                      onClick={() => {
+                        const targetTrack = modal.track;
+                        closeModal();
+                        void removeDownload(targetTrack);
+                      }}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+
+                <div className="dl-option-card">
+                  <button
+                    className="dl-option-btn"
+                    type="button"
+                    onClick={() => {
+                      const targetTrack = modal.track;
+                      closeModal();
+                      void downloadTrack(targetTrack, "device");
+                    }}
+                  >
+                    <span className="dl-option-title">Local Storage</span>
+                    <span className="dl-option-desc">
+                      Save audio file (.m4a) to device Downloads for ringtones or other apps.
+                    </span>
+                  </button>
+                </div>
+              </div>
+              <div className="modal-actions" style={{ marginTop: 16 }}>
+                <button className="btn" type="button" onClick={closeModal}>
+                  Cancel
                 </button>
               </div>
             </>

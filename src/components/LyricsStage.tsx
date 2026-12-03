@@ -33,16 +33,13 @@ export function LyricsStage() {
     lyricsTimings,
     activeLyricIndex,
     activeWordIndex,
-    lyricOffset,
-    shiftLyricOffset,
     toggleShuffle,
     prevTrack,
     togglePlay,
     nextTrack,
     toggleRepeat,
     openAddToPlaylistModal,
-    downloadTrack,
-    removeDownload,
+    openDownloadModal,
     seekToRatio,
     commitSeek,
     seekToTime,
@@ -166,33 +163,13 @@ export function LyricsStage() {
             <button
               className={`icon-btn${isDl ? " active" : ""}${isBusy ? " downloading" : ""}`}
               id="stageDownload"
-              title={isBusy ? "Downloading…" : isDl ? "Downloaded" : "Download for offline"}
-              aria-label="Download for offline"
+              title={isBusy ? "Downloading…" : "Download options"}
+              aria-label="Download options"
               onClick={() => {
-                if (!current) return;
-                if (isDl) void removeDownload(current);
-                else void downloadTrack(current);
+                if (current) openDownloadModal(current);
               }}
             >
               {isBusy ? <span className="toast-spinner" /> : isDl ? <CheckIcon /> : <DownloadIcon />}
-            </button>
-          </div>
-
-          <div className="ly-sync" role="group" aria-label="Lyric sync offset">
-            <button className="ly-nudge" id="lyMinus" title="Lyrics earlier" onClick={() => shiftLyricOffset(-0.5)}>
-              −
-            </button>
-            <button
-              className={`ly-offset${Math.abs(lyricOffset) > 0.01 ? " on" : ""}`}
-              id="lyOffset"
-              title={Math.abs(lyricOffset) > 0.01 ? "Tap to reset sync" : "Shift lyrics in time"}
-              onClick={() => shiftLyricOffset(0, true)}
-            >
-              {lyricOffset > 0 ? "+" : ""}
-              {lyricOffset.toFixed(1)}s
-            </button>
-            <button className="ly-nudge" id="lyPlus" title="Lyrics later" onClick={() => shiftLyricOffset(0.5)}>
-              +
             </button>
           </div>
         </div>

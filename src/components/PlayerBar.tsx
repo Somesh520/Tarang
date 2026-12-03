@@ -33,8 +33,7 @@ export function PlayerBar() {
     openLyrics,
     toggleLike,
     openAddToPlaylistModal,
-    downloadTrack,
-    removeDownload,
+    openDownloadModal,
     toggleShuffle,
     prevTrack,
     togglePlay,
@@ -103,12 +102,10 @@ export function PlayerBar() {
         <button
           className={`icon-btn${isDl ? " active" : ""}${isBusy ? " downloading" : ""}`}
           id="downloadBtn"
-          title={isBusy ? "Downloading…" : isDl ? "Downloaded (click to remove)" : "Download for offline"}
-          aria-label="Download for offline"
+          title={isBusy ? "Downloading…" : "Download options"}
+          aria-label="Download options"
           onClick={() => {
-            if (!current) return;
-            if (isDl) void removeDownload(current);
-            else void downloadTrack(current);
+            if (current) openDownloadModal(current);
           }}
         >
           {isBusy ? <span className="toast-spinner" /> : isDl ? <CheckIcon /> : <DownloadIcon />}

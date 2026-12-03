@@ -1,7 +1,7 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { api, apiPost, cacheAudioBlob, deleteCachedAudio, fetchTrackAudioBlob } from "@/lib/api";
+import { api, apiPost, cacheAudioBlob, deleteCachedAudio, fetchTrackAudioBlob, triggerDeviceDownload } from "@/lib/api";
 import {
   AVOIDED_RECOMMENDATION_VARIANTS,
   computeWordTimings,
@@ -48,6 +48,7 @@ type ModalState =
   | { type: "none" }
   | { type: "new-playlist"; track: Track | null }
   | { type: "add-to-playlist"; track: Track }
+  | { type: "download-choice"; track: Track }
   | { type: "jam" }
   | { type: "install-help" };
 
@@ -114,7 +115,7 @@ interface TarangContextValue {
   toggleRepeat: () => void;
   toggleLike: (track?: Track | null) => void;
   dislikeTrack: (track: Track) => void;
-  downloadTrack: (track: Track) => Promise<void>;
+  downloadTrack: (track: Track, target?: "cache" | "device") => Promise<void>;
   removeDownload: (track: Track) => Promise<void>;
 
   // Playlists
@@ -133,8 +134,6 @@ interface TarangContextValue {
   lyricsTimings: LyricWordTiming[][];
   activeLyricIndex: number;
   activeWordIndex: number;
-  lyricOffset: number;
-  shiftLyricOffset: (delta: number, reset?: boolean) => void;
 
   // Popover & Modals & Toasts
   popover: PopoverState;
@@ -143,6 +142,7 @@ interface TarangContextValue {
   modal: ModalState;
   openNewPlaylistModal: (track?: Track | null) => void;
   openAddToPlaylistModal: (track: Track) => void;
+  openDownloadModal: (track: Track) => void;
   openJamModal: () => void;
   closeModal: () => void;
   toasts: ToastItem[];
@@ -211,7 +211,6 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const [lyricsTimings, setLyricsTimings] = useState<LyricWordTiming[][]>([]);
   const [activeLyricIndex, setActiveLyricIndex] = useState(-1);
   const [activeWordIndex, setActiveWordIndex] = useState(-1);
-  const [lyricOffset, setLyricOffsetState] = useState(0);
 
   const [popover, setPopover] = useState<PopoverState>({ open: false, track: null, rect: null, playlistId: null });
   const [modal, setModal] = useState<ModalState>({ type: "none" });
@@ -263,7 +262,6 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const loadedLyricsFoundRef = useRef(false);
   const consecutiveErrorsRef = useRef(0);
   const activeDownloadsRef = useRef<Set<string>>(new Set());
-  const lyricOffsetRef = useRef(0);
   const lyricsLinesRef = useRef<LyricLine[]>([]);
   const lyricsTimingsRef = useRef<LyricWordTiming[][]>([]);
   const activeLyricRef = useRef(-1);
@@ -668,9 +666,6 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       }
       loadedLyricsIdRef.current = track.id;
       loadedLyricsFoundRef.current = false;
-      const savedOffset = Number(storeRef.current.lyricOffsets?.[track.id]) || 0;
-      lyricOffsetRef.current = savedOffset;
-      setLyricOffsetState(savedOffset);
       setLyricsMeta(`${track.artist} · searching…`);
       setLyricsData(null);
       setLyricsLines([]);
@@ -1492,7 +1487,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       const lines = lyricsLinesRef.current;
       const timings = lyricsTimingsRef.current;
       if (audio && lines.length) {
-        const time = audio.currentTime + 0.12 + lyricOffsetRef.current;
+        const time = audio.currentTime + 0.12;
         let idx = -1;
         for (let i = 0; i < lines.length; i++) {
           if (lines[i].t <= time) idx = i;
@@ -1533,25 +1528,6 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [loadLyricsForTrack],
-  );
-
-  const shiftLyricOffset = useCallback(
-    (delta: number, reset = false) => {
-      const id = currentRef.current?.id;
-      if (!id) return;
-      const next = reset ? 0 : lyricOffsetRef.current + delta;
-      const clamped = Math.max(-30, Math.min(30, Math.round(next * 10) / 10));
-      lyricOffsetRef.current = clamped;
-      setLyricOffsetState(clamped);
-      updateStore((prev) => {
-        const offsets = { ...prev.lyricOffsets };
-        if (Math.abs(clamped) < 0.01) delete offsets[id];
-        else offsets[id] = clamped;
-        return { ...prev, lyricOffsets: offsets };
-      });
-      toast(`Lyrics sync ${clamped > 0 ? "+" : ""}${clamped.toFixed(1)}s`, "ok");
-    },
-    [toast, updateStore],
   );
 
   const setView = useCallback((name: ViewName, params: { id?: string } = {}) => {
@@ -1642,43 +1618,56 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   );
 
   const downloadTrack = useCallback(
-    async (track: Track) => {
+    async (track: Track, target: "cache" | "device" = "cache") => {
       if (!track || !track.id) return;
-      if (storeRef.current.downloads[track.id]) {
-        toast(`Already downloaded “${track.title}”`);
+      if (target === "cache" && storeRef.current.downloads[track.id]) {
+        toast(`Already in Cache Storage: “${track.title}”`);
         return;
       }
-      if (activeDownloadsRef.current.has(track.id)) {
+      const lockKey = `${track.id}:${target}`;
+      if (activeDownloadsRef.current.has(lockKey)) {
         toast(`Already downloading “${track.title}”…`);
         return;
       }
 
-      activeDownloadsRef.current.add(track.id);
-      setActiveDownloads(new Set(activeDownloadsRef.current));
+      activeDownloadsRef.current.add(lockKey);
+      setActiveDownloads(new Set([...activeDownloadsRef.current].map((k) => k.split(":")[0])));
       const toastId = createUuid();
-      const dismiss = showToastWithId(toastId, `Downloading “${track.title}”… (0%)`, "downloading", true);
+      const label = target === "device" ? "to Local Storage" : "to Cache Storage";
+      const dismiss = showToastWithId(toastId, `Downloading “${track.title}” ${label}… (0%)`, "downloading", true);
 
       try {
-        const { blob, mime } = await fetchTrackAudioBlob(track.id, (pct) => {
-          updateToastById(toastId, `Downloading “${track.title}”… (${pct}%)`);
-        });
-        if (!blob || !blob.size) throw new Error("Empty audio received");
-        await cacheAudioBlob(track.id, blob, mime);
-        updateStore((prev) => ({
-          ...prev,
-          downloads: {
-            ...prev.downloads,
-            [track.id]: { ...track, downloadedAt: Date.now(), sizeBytes: blob.size },
+        const quality = target === "device" ? "aac" : "hifi";
+        const { blob, mime } = await fetchTrackAudioBlob(
+          track.id,
+          (pct) => {
+            updateToastById(toastId, `Downloading “${track.title}” ${label}… (${pct}%)`);
           },
-        }));
-        dismiss();
-        toast(`Downloaded “${track.title}” for offline play`, "ok");
+          quality,
+        );
+        if (!blob || !blob.size) throw new Error("Empty audio received");
+        if (target === "device") {
+          const filename = triggerDeviceDownload(blob, mime, track);
+          dismiss();
+          toast(`Saved “${filename}” to Local Storage`, "ok");
+        } else {
+          await cacheAudioBlob(track.id, blob, mime);
+          updateStore((prev) => ({
+            ...prev,
+            downloads: {
+              ...prev.downloads,
+              [track.id]: { ...track, downloadedAt: Date.now(), sizeBytes: blob.size },
+            },
+          }));
+          dismiss();
+          toast(`Saved “${track.title}” to Cache Storage`, "ok");
+        }
       } catch (err: any) {
         dismiss();
         toast(`Couldn't download: ${err?.message || "Network error"}`, "err");
       } finally {
-        activeDownloadsRef.current.delete(track.id);
-        setActiveDownloads(new Set(activeDownloadsRef.current));
+        activeDownloadsRef.current.delete(lockKey);
+        setActiveDownloads(new Set([...activeDownloadsRef.current].map((k) => k.split(":")[0])));
       }
     },
     [showToastWithId, toast, updateStore, updateToastById],
@@ -1935,14 +1924,13 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       lyricsTimings,
       activeLyricIndex,
       activeWordIndex,
-      lyricOffset,
-      shiftLyricOffset,
       popover,
       openTrackMenu,
       closePopover,
       modal,
       openNewPlaylistModal: (track = null) => setModal({ type: "new-playlist", track }),
       openAddToPlaylistModal: (track) => setModal({ type: "add-to-playlist", track }),
+      openDownloadModal: (track) => setModal({ type: "download-choice", track }),
       openJamModal: () => setModal({ type: "jam" }),
       closeModal: () => setModal({ type: "none" }),
       toasts,
@@ -2008,8 +1996,6 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       lyricsTimings,
       activeLyricIndex,
       activeWordIndex,
-      lyricOffset,
-      shiftLyricOffset,
       popover,
       openTrackMenu,
       closePopover,

@@ -35,6 +35,41 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+async function serveCachedAudio(cached, request) {
+  const range = request.headers.get("range");
+  if (range) {
+    const blob = await cached.blob();
+    const match = range.match(/bytes=(\d+)-(\d*)/);
+    if (match && blob.size > 0) {
+      const start = parseInt(match[1], 10);
+      const requestedEnd = match[2] ? parseInt(match[2], 10) : blob.size - 1;
+      const end = Math.min(blob.size - 1, requestedEnd);
+      if (start >= blob.size || start > end) {
+        return new Response(null, {
+          status: 416,
+          statusText: "Range Not Satisfiable",
+          headers: {
+            "Content-Range": `bytes */${blob.size}`,
+          },
+        });
+      }
+      const chunk = blob.slice(start, end + 1);
+      return new Response(chunk, {
+        status: 206,
+        statusText: "Partial Content",
+        headers: {
+          "Content-Type": cached.headers.get("content-type") || "audio/webm",
+          "Content-Range": `bytes ${start}-${end}/${blob.size}`,
+          "Content-Length": String(chunk.size),
+          "Accept-Ranges": "bytes",
+          "X-Tarang-Offline": "true",
+        },
+      });
+    }
+  }
+  return cached;
+}
+
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
@@ -44,45 +79,20 @@ self.addEventListener("fetch", (event) => {
   if (url.pathname === "/api/stream") {
     const videoId = url.searchParams.get("id");
     if (!videoId) return;
+    const quality = url.searchParams.get("quality");
     const cacheKey = `/offline-audio/${encodeURIComponent(videoId)}`;
     event.respondWith((async () => {
       const audioCache = await caches.open(AUDIO_CACHE);
       const cached = await audioCache.match(cacheKey);
-      if (cached) {
-        const range = request.headers.get("range");
-        if (range) {
-          const blob = await cached.blob();
-          const match = range.match(/bytes=(\d+)-(\d*)/);
-          if (match && blob.size > 0) {
-            const start = parseInt(match[1], 10);
-            const requestedEnd = match[2] ? parseInt(match[2], 10) : blob.size - 1;
-            const end = Math.min(blob.size - 1, requestedEnd);
-            if (start >= blob.size || start > end) {
-              return new Response(null, {
-                status: 416,
-                statusText: "Range Not Satisfiable",
-                headers: {
-                  "Content-Range": `bytes */${blob.size}`,
-                },
-              });
-            }
-            const chunk = blob.slice(start, end + 1);
-            return new Response(chunk, {
-              status: 206,
-              statusText: "Partial Content",
-              headers: {
-                "Content-Type": cached.headers.get("content-type") || "audio/webm",
-                "Content-Range": `bytes ${start}-${end}/${blob.size}`,
-                "Content-Length": String(chunk.size),
-                "Accept-Ranges": "bytes",
-                "X-Tarang-Offline": "true",
-              },
-            });
-          }
-        }
-        return cached;
+      if (cached && (!quality || quality === "hifi")) {
+        return serveCachedAudio(cached, request);
       }
-      return fetch(request);
+      try {
+        return await fetch(request);
+      } catch (err) {
+        if (cached) return serveCachedAudio(cached, request);
+        throw err;
+      }
     })());
     return;
   }

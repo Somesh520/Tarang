@@ -420,6 +420,21 @@ img{display:block;max-width:100%}
 .pl-select-name{font-size:13.5px;font-weight:550;color:#f0f2f5}
 .pl-select-meta{font-size:11.5px;color:var(--muted)}
 .pl-empty-note{padding:16px 8px;text-align:center;color:var(--muted);font-size:13px}
+.dl-option-list{display:flex;flex-direction:column;gap:10px;margin:6px 0}
+.dl-option-card{
+  display:flex;align-items:center;gap:10px;padding:12px 14px;border-radius:12px;
+  border:1px solid var(--line);background:rgba(255,255,255,.03);
+  transition:background .15s,border-color .15s;
+}
+.dl-option-card:hover{background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.18)}
+.dl-option-btn{
+  flex:1;min-width:0;display:flex;flex-direction:column;gap:3px;text-align:left;
+  background:none;border:0;padding:0;cursor:pointer;
+}
+.dl-option-btn:disabled{cursor:default;opacity:.8}
+.dl-option-title{font-size:14px;font-weight:650;color:#fff}
+.dl-option-desc{font-size:12px;line-height:1.45;color:var(--muted)}
+.dl-remove-btn{flex:none;padding:6px 11px;font-size:12px}
 .jam-modal-grid{display:grid;gap:14px}
 .jam-box{
   padding:14px;border-radius:12px;border:1px solid var(--line);background:rgba(255,255,255,.025);
@@ -677,13 +692,6 @@ button.tag:hover{border-color:rgba(217,255,75,.45);color:var(--accent)}
 }
 .ly-line.active{animation:lyricSlideLeft .42s ease-out}
 
-/* lyric sync nudge */
-.ly-sync{display:flex;align-items:center;gap:1px;background:rgba(255,255,255,.05);border:1px solid var(--line);border-radius:999px;padding:2px;flex:none}
-.ly-nudge{width:25px;height:25px;border-radius:50%;border:0;background:none;color:var(--muted);font-size:15px;line-height:1;cursor:pointer;padding:0}
-.ly-nudge:hover{background:rgba(255,255,255,.09);color:var(--text)}
-.ly-offset{border:0;background:none;color:var(--muted-2);font:inherit;font-size:11px;min-width:36px;cursor:pointer;padding:0 2px;letter-spacing:.02em}
-.ly-offset:hover{color:var(--text)}
-.ly-offset.on{color:var(--accent)}
 .ly-hint{margin:0 0 18px;font-size:11.5px;line-height:1.6;color:var(--accent);opacity:.75;letter-spacing:.01em}
 
 /* ================= now playing · lyrics stage ================= */
@@ -763,7 +771,7 @@ button.tag:hover{border-color:rgba(217,255,75,.45);color:var(--accent)}
 .stage-play svg{width:18px;height:18px}
 .stage-right{display:flex;align-items:center;height:100%;min-width:0}
 .stage .lyrics-body{
-  width:100%;height:78vh;max-height:78vh;padding:26vh 6px 26vh 0;
+  width:100%;height:78vh;max-height:78vh;padding:26vh 6px 26vh clamp(28px,5vw,88px);
   mask-image:linear-gradient(to bottom,transparent,#000 18%,#000 76%,transparent);
   -webkit-mask-image:linear-gradient(to bottom,transparent,#000 18%,#000 76%,transparent);
 }
@@ -826,13 +834,12 @@ body.stage-open{overflow:hidden}
   .stage-cover{border-radius:12px}
   .stage-meta{grid-column:2;grid-row:1/3;min-width:0}
   .stage-meta h3{white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
-  .stage-transport,.stage-controls,.ly-sync{grid-column:1/-1}
+  .stage-transport,.stage-controls{grid-column:1/-1}
   .stage-transport{margin:0}
   .stage-times{margin-top:2px}
   .stage-controls{justify-content:space-between;gap:4px}
   .stage-controls .icon-btn{width:40px;height:40px}
   .stage-play{width:44px;height:44px}
-  .ly-sync{justify-self:center}
   .stage-right{height:auto;min-height:0;overflow:hidden}
   .stage .lyrics-body{
     height:100%;

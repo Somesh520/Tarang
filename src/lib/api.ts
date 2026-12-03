@@ -60,8 +60,11 @@ async function fetchAudioRange(streamUrl: string, start: number, end: number): P
 export async function fetchTrackAudioBlob(
   id: string,
   onProgress?: (pct: number) => void,
+  quality: "hifi" | "data" | "aac" = "hifi",
 ): Promise<{ blob: Blob; mime: string }> {
-  const streamUrl = `/api/stream?id=${encodeURIComponent(id)}`;
+  const params = new URLSearchParams({ id });
+  if (quality !== "hifi") params.set("quality", quality);
+  const streamUrl = `/api/stream?${params.toString()}`;
   const chunkSize = 1024 * 1024; // 1MB chunks bypass YouTube throttling
 
   const first = await fetchAudioRange(streamUrl, 0, chunkSize - 1);
@@ -89,6 +92,40 @@ export async function fetchTrackAudioBlob(
 
   onProgress?.(100);
   return { blob: new Blob(chunks, { type: mime }), mime };
+}
+
+function extensionForMime(mime: string): string {
+  const lower = String(mime || "").toLowerCase();
+  if (lower.includes("webm")) return "webm";
+  if (lower.includes("mpeg") || lower.includes("mp3")) return "mp3";
+  if (lower.includes("mp4") || lower.includes("m4a") || lower.includes("aac")) return "m4a";
+  return "m4a";
+}
+
+function sanitizeFilename(raw: string): string {
+  return String(raw || "")
+    .replace(/[\\/:*?"<>|]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function triggerDeviceDownload(blob: Blob, mime: string, track: { title: string; artist: string }): string {
+  const ext = extensionForMime(mime);
+  const title = sanitizeFilename(track.title) || "Tarang Track";
+  const artist = sanitizeFilename(track.artist);
+  const base = artist && artist.toLowerCase() !== "unknown artist" ? `${title} - ${artist}` : title;
+  const filename = `${base.slice(0, 110)}.${ext}`;
+
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  return filename;
 }
 
 export async function cacheAudioBlob(trackId: string, blob: Blob, mime: string) {
