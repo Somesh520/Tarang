@@ -1,8 +1,8 @@
 "use client";
 
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useTarang } from "@/context/TarangContext";
-import { InstallIcon, JamIcon, MenuIcon, SearchIcon } from "./Icons";
+import { CloseIcon, InstallIcon, JamIcon, MenuIcon, SearchIcon } from "./Icons";
 
 export function Topbar() {
   const {
@@ -24,6 +24,7 @@ export function Topbar() {
     handleInstallClick,
   } = useTarang();
 
+  const [searchFocused, setSearchFocused] = useState(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -43,7 +44,7 @@ export function Topbar() {
   };
 
   return (
-    <header className="topbar">
+    <header className={`topbar${searchFocused ? " searching" : ""}`}>
       <button
         className="icon-btn menu-btn"
         id="menuBtn"
@@ -73,14 +74,36 @@ export function Topbar() {
           autoComplete="off"
           spellCheck={false}
           value={searchQuery}
+          onFocus={() => setSearchFocused(true)}
+          onBlur={() => setSearchFocused(false)}
           onChange={(e) => handleInput(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               if (debounceRef.current) clearTimeout(debounceRef.current);
               void runSearch(searchQuery);
+              e.currentTarget.blur();
             }
           }}
         />
+        {(searchQuery || searchFocused) && (
+          <button
+            type="button"
+            className="search-clear-btn"
+            aria-label={searchQuery ? "Clear search" : "Close search"}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              if (debounceRef.current) clearTimeout(debounceRef.current);
+              if (searchQuery) {
+                setSearchQuery("");
+              } else {
+                searchInputRef.current?.blur();
+                setSearchFocused(false);
+              }
+            }}
+          >
+            <CloseIcon />
+          </button>
+        )}
         <kbd>⌘K</kbd>
       </label>
 

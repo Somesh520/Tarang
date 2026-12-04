@@ -278,6 +278,8 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   }));
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const keepaliveCtxRef = useRef<AudioContext | null>(null);
+  const keepaliveRunningRef = useRef(false);
   const transitioningAudioRef = useRef(false);
   const lastMediaPosUpdateRef = useRef(0);
   const preloadedNextRef = useRef<{ id: string; blobUrl: string } | null>(null);
@@ -874,6 +876,41 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const startAudioKeepalive = useCallback(() => {
+    try {
+      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return;
+      let ctx = keepaliveCtxRef.current;
+      if (!ctx || ctx.state === "closed") {
+        ctx = new Ctx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = 18;
+        // Inaudible -96 dB floor keeps Chromium Android's background MediaSession & network sockets active between tracks
+        gain.gain.value = 0.000015;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        keepaliveCtxRef.current = ctx;
+      }
+      keepaliveRunningRef.current = true;
+      if (ctx.state === "suspended") {
+        void ctx.resume().catch(() => {});
+      }
+    } catch {
+      /* ignore Web Audio restrictions */
+    }
+  }, []);
+
+  const pauseAudioKeepalive = useCallback(() => {
+    keepaliveRunningRef.current = false;
+    const ctx = keepaliveCtxRef.current;
+    if (ctx && ctx.state === "running") {
+      void ctx.suspend().catch(() => {});
+    }
+  }, []);
+
   const preloadUpcomingAudio = useCallback(
     (track: Track | null | undefined) => {
       if (!track?.id) return;
@@ -885,9 +922,15 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       const targetId = track.id;
       fetch(`/api/stream?id=${encodeURIComponent(targetId)}&prefetch=1`, { signal: ac.signal })
         .then(async (res) => {
-          if (!res.ok) return null;
+          if (!res.ok) {
+            if (preloadStartedIdRef.current === targetId) preloadStartedIdRef.current = null;
+            return null;
+          }
           const blob = await res.blob();
-          if (ac.signal.aborted || !blob.size) return null;
+          if (ac.signal.aborted || !blob.size) {
+            if (preloadStartedIdRef.current === targetId) preloadStartedIdRef.current = null;
+            return null;
+          }
           const blobUrl = URL.createObjectURL(blob);
           if (preloadedNextRef.current && preloadedNextRef.current.id !== targetId) {
             URL.revokeObjectURL(preloadedNextRef.current.blobUrl);
@@ -895,7 +938,10 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           preloadedNextRef.current = { id: targetId, blobUrl };
           return blobUrl;
         })
-        .catch(() => null);
+        .catch(() => {
+          if (preloadStartedIdRef.current === targetId) preloadStartedIdRef.current = null;
+          return null;
+        });
     },
     [clearPreloadedAudio],
   );
@@ -908,13 +954,14 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         .then((track) => {
           if (token === recTokenRef.current && currentRef.current?.id === seed.id) {
             prewarmTrackOnServer(track);
+            if (track) preloadUpcomingAudio(track);
             return track;
           }
           return null;
         })
         .catch(() => null);
     },
-    [findNextRecommendation, prewarmTrackOnServer],
+    [findNextRecommendation, preloadUpcomingAudio, prewarmTrackOnServer],
   );
 
   const finalizeSession = useCallback(() => {
@@ -948,6 +995,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
 
   const beginTransitionBridge = useCallback(() => {
     transitioningAudioRef.current = true;
+    startAudioKeepalive();
     if ("mediaSession" in navigator) {
       try {
         navigator.mediaSession.playbackState = "playing";
@@ -955,7 +1003,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         /* ignore */
       }
     }
-  }, []);
+  }, [startAudioKeepalive]);
 
   const endTransitionBridge = useCallback(() => {
     transitioningAudioRef.current = false;
@@ -1043,24 +1091,24 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       }
 
       const preloaded = preloadedNextRef.current;
-      const streamUrl =
-        preloaded && preloaded.id === cleanTrack.id
-          ? preloaded.blobUrl
-          : `/api/stream?id=${encodeURIComponent(cleanTrack.id)}`;
-      if (preloaded && preloaded.id !== cleanTrack.id) {
-        clearPreloadedAudio(cleanTrack.id);
+      const hasPreloaded = Boolean(preloaded && preloaded.id === cleanTrack.id);
+      const streamUrl = hasPreloaded && preloaded ? preloaded.blobUrl : `/api/stream?id=${encodeURIComponent(cleanTrack.id)}`;
+      if (!hasPreloaded) {
+        clearPreloadedAudio();
       }
 
       audio.src = streamUrl;
       try {
         if (jamCuePaused) {
           endTransitionBridge();
+          pauseAudioKeepalive();
           j.applyingRemote = true;
           audio.pause();
           setTimeout(() => {
             j.applyingRemote = false;
           }, 150);
         } else {
+          startAudioKeepalive();
           await audio.play();
           consecutiveErrorsRef.current = 0;
           taste.record("play", cleanTrack);
@@ -1074,23 +1122,31 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       } catch (err: any) {
         if (err && err.name === "NotAllowedError" && j.active) {
           endTransitionBridge();
+          pauseAudioKeepalive();
           j.needsGesture = true;
           syncJamSnapshot();
           toast("Tap “Tap to sync audio” to listen with the Jam", "ok");
         } else if (err && err.name !== "AbortError") {
-          // Retry once quickly on mobile lockscreen transitions before skipping cleanly
-          try {
-            await new Promise((r) => setTimeout(r, 350));
-            if (currentRef.current?.id === cleanTrack.id) {
+          let playedAfterRetry = false;
+          for (const waitMs of [400, 1200]) {
+            try {
+              await new Promise((r) => setTimeout(r, waitMs));
+              if (currentRef.current?.id !== cleanTrack.id) break;
               await audio.play();
               consecutiveErrorsRef.current = 0;
+              playedAfterRetry = true;
+              break;
+            } catch {
+              /* retry backoff */
             }
-          } catch {
+          }
+          if (!playedAfterRetry && currentRef.current?.id === cleanTrack.id) {
             endTransitionBridge();
             if (err.name !== "NotAllowedError" && consecutiveErrorsRef.current < 3) {
               consecutiveErrorsRef.current += 1;
               void nextTrackRef.current(true, true);
             } else {
+              pauseAudioKeepalive();
               toast("Couldn't start playback.", "err");
             }
           }
@@ -1106,9 +1162,11 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       endTransitionBridge,
       finalizeSession,
       loadLyricsForTrack,
+      pauseAudioKeepalive,
       prepareNextRecommendation,
       prewarmTrackOnServer,
       rememberRecent,
+      startAudioKeepalive,
       syncJamSnapshot,
       toast,
     ],
@@ -1249,6 +1307,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     }
     const j = jamRef.current;
     if (audio.paused) {
+      startAudioKeepalive();
       audio.play().catch(() => {});
       if (j.active) {
         j.cueTrackId = null;
@@ -1256,13 +1315,14 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       }
     } else {
       endTransitionBridge();
+      pauseAudioKeepalive();
       audio.pause();
       if (j.active) {
         j.cueTrackId = null;
         void broadcastJamUpdate("pause", { playing: false, position: audio.currentTime || 0 });
       }
     }
-  }, [broadcastJamUpdate, endTransitionBridge, startTrack]);
+  }, [broadcastJamUpdate, endTransitionBridge, pauseAudioKeepalive, startAudioKeepalive, startTrack]);
 
   const seekToRatio = useCallback((ratio: number) => {
     const audio = audioRef.current;
@@ -1556,7 +1616,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       setCurrentTime(cur);
       setDuration(dur);
       if (currentRef.current && audio.getAttribute("src") && !audio.paused) {
-        if ((cur >= 10 || (dur > 0 && cur >= dur * 0.4)) && upcomingTrackRef.current) {
+        if ((cur >= 2 || (dur > 0 && cur >= dur * 0.25)) && upcomingTrackRef.current) {
           preloadUpcomingAudio(upcomingTrackRef.current);
         }
         const now = Date.now();
@@ -1600,6 +1660,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
 
     const onPlay = () => {
       setIsPlaying(true);
+      startAudioKeepalive();
       const j = jamRef.current;
       if (j.active && j.needsGesture && currentRef.current?.id === j.track?.id) {
         j.needsGesture = false;
@@ -1619,6 +1680,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       // Ignore intermediate browser pause events fired while switching tracks or transitioning on track end
       if (transitioningAudioRef.current || audio.ended) return;
       setIsPlaying(false);
+      pauseAudioKeepalive();
       if (audio.playbackRate !== 1) audio.playbackRate = 1;
       if (currentRef.current && audio.getAttribute("src")) {
         saveLastPlayback(currentRef.current, audio.currentTime || 0);
@@ -1699,6 +1761,11 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       endTransitionBridge();
+      pauseAudioKeepalive();
+      if (keepaliveCtxRef.current && keepaliveCtxRef.current.state !== "closed") {
+        void keepaliveCtxRef.current.close().catch(() => {});
+        keepaliveCtxRef.current = null;
+      }
       clearPreloadedAudio();
       audio.pause();
       audio.src = "";
@@ -1711,7 +1778,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       audio.removeEventListener("ended", onEnded);
       audio.removeEventListener("error", onError);
     };
-  }, [applyRemoteSeek, beginTransitionBridge, broadcastJamUpdate, clearPreloadedAudio, endTransitionBridge, expectedJamPos, preloadUpcomingAudio, syncJamPlayback, syncJamSnapshot, toast]);
+  }, [applyRemoteSeek, beginTransitionBridge, broadcastJamUpdate, clearPreloadedAudio, endTransitionBridge, expectedJamPos, pauseAudioKeepalive, preloadUpcomingAudio, startAudioKeepalive, syncJamPlayback, syncJamSnapshot, toast]);
 
   // Update MediaSession metadata when track changes
   useEffect(() => {
