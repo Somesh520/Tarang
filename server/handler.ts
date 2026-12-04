@@ -89,11 +89,11 @@ const recentResolveCounts = new Map<string, number>();
 function checkResolveRateLimit(ip: string, videoId: string): Response | null {
   const now = Date.now();
   const dedupeKey = `${ip}:${videoId}`;
-  if (now - (recentResolveCounts.get(dedupeKey) || 0) < 30_000) return null;
+  if (now - (recentResolveCounts.get(dedupeKey) || 0) < 45_000) return null;
 
-  const burst = checkRateLimit("res-min", ip, 12, 60_000);
+  const burst = checkRateLimit("res-min", ip, 30, 60_000);
   if (burst) return burst;
-  const hourly = checkRateLimit("res-hr", ip, 80, 3_600_000);
+  const hourly = checkRateLimit("res-hr", ip, 300, 3_600_000);
   if (hourly) return hourly;
 
   recentResolveCounts.set(dedupeKey, now);
@@ -421,7 +421,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       if (req.method === "HEAD") return headAudio(id, quality);
 
       const ip = clientIp(req);
-      const chunkLimited = checkRateLimit("chunks", ip, 160, 60_000);
+      const chunkLimited = checkRateLimit("chunks", ip, 300, 60_000);
       if (chunkLimited) return chunkLimited;
 
       const range = (req.headers.get("range") || "").trim();

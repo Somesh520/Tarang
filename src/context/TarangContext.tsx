@@ -1067,7 +1067,6 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     (track: Track | null | undefined) => {
       if (!track?.id) return;
       upcomingTrackRef.current = track;
-      fetch(`/api/track?id=${encodeURIComponent(track.id)}`).catch(() => {});
       stageUpcomingOnStandby(track);
     },
     [stageUpcomingOnStandby],
@@ -1978,7 +1977,12 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         }
         beginTransitionBridge();
         toast("Couldn't play this track. Skipping.", "err");
-        void nextTrackRef.current(true, true);
+        const failedTrackId = track.id;
+        setTimeout(() => {
+          if (currentRef.current?.id === failedTrackId) {
+            void nextTrackRef.current(true, true);
+          }
+        }, 900);
       };
 
       el.addEventListener("loadedmetadata", onLoadedMetadata);

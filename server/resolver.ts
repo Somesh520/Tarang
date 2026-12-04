@@ -111,9 +111,9 @@ const failureCache = new TtlCache<{ code: string; message: string; detail?: stri
 const FAILURE_TTL = 45_000;
 const inflight = new Map<string, Promise<Resolved>>();
 
-const MAX_CONCURRENT = 3;
-const GLOBAL_RESOLVE_PER_MIN = Number(process.env.YT_GLOBAL_RPM) || 28;
-const GLOBAL_RESOLVE_PER_HOUR = Number(process.env.YT_GLOBAL_RPH) || 260;
+const MAX_CONCURRENT = 5;
+const GLOBAL_RESOLVE_PER_MIN = Number(process.env.YT_GLOBAL_RPM) || 90;
+const GLOBAL_RESOLVE_PER_HOUR = Number(process.env.YT_GLOBAL_RPH) || 1200;
 const globalMinHits: number[] = [];
 const globalHourHits: number[] = [];
 let active = 0;
@@ -438,7 +438,7 @@ export async function resolve(videoId: string, quality: Quality = "hifi"): Promi
       try {
         return await Promise.race([doResolve(videoId, quality), budget]);
       } catch (err) {
-        if (err instanceof ResolveError) {
+        if (err instanceof ResolveError && err.code !== "RATE_LIMITED") {
           // A timeout is transient, so it is remembered only briefly.
           const ttl = err.code === "TIMEOUT" ? 15_000 : FAILURE_TTL;
           failureCache.set(key, { code: err.code, message: err.message, detail: err.detail }, ttl);
