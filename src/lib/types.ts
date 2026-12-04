@@ -1,3 +1,10 @@
+export interface AudioQualityInfo {
+  itag: string;
+  bitrateKbps: number;
+  ext: string;
+  source: "jiosaavn" | "direct" | "ytdlp";
+}
+
 export interface Track {
   id: string;
   title: string;

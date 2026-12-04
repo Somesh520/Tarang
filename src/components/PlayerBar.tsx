@@ -2,7 +2,7 @@
 
 import React from "react";
 import { useTarang } from "@/context/TarangContext";
-import { fmtTime } from "@/lib/store";
+import { fmtTime, formatAudioQuality } from "@/lib/store";
 import {
   DownloadIcon,
   HeartIcon,
@@ -24,6 +24,7 @@ export function PlayerBar() {
   const {
     store,
     current,
+    audioQuality,
     loadingTrack,
     isPlaying,
     currentTime,
@@ -54,6 +55,7 @@ export function PlayerBar() {
 
   const pct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
   const volPct = Math.round((store.muted ? 0 : store.volume) * 100);
+  const qualityBadge = formatAudioQuality(audioQuality);
 
   return (
     <footer className="player" id="player">
@@ -181,6 +183,15 @@ export function PlayerBar() {
       </div>
 
       <div className="player-right">
+        {qualityBadge && (
+          <span
+            className={`quality-pill${qualityBadge.hifi ? " hifi" : ""}`}
+            id="audioQualityBadge"
+            title={qualityBadge.title}
+          >
+            {qualityBadge.label}
+          </span>
+        )}
         <button
           className={`icon-btn${store.muted || store.volume === 0 ? " active" : ""}`}
           id="volBtn"

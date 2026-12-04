@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef } from "react";
 import { useTarang } from "@/context/TarangContext";
-import { fmtTime } from "@/lib/store";
+import { fmtTime, formatAudioQuality } from "@/lib/store";
 import {
   CheckIcon,
   CloseIcon,
@@ -21,6 +21,7 @@ export function LyricsStage() {
   const {
     store,
     current,
+    audioQuality,
     isPlaying,
     currentTime,
     duration,
@@ -66,6 +67,7 @@ export function LyricsStage() {
   const isDl = current ? Boolean(store.downloads[current.id]) : false;
   const isBusy = current ? activeDownloads.has(current.id) : false;
   const isEmptyLyrics = Boolean(lyricsData && !lyricsData.found);
+  const qualityBadge = formatAudioQuality(audioQuality);
 
   const plainLines =
     lyricsData && lyricsData.found && !lyricsData.synced
@@ -97,6 +99,11 @@ export function LyricsStage() {
           <div className="stage-meta">
             <h3 id="lyTitle">{current?.title || "Lyrics"}</h3>
             <p id="lyricsMeta">{lyricsMeta}</p>
+            {qualityBadge && (
+              <span className={`quality-pill stage-quality${qualityBadge.hifi ? " hifi" : ""}`} title={qualityBadge.title}>
+                {qualityBadge.title}
+              </span>
+            )}
           </div>
 
           <div className="stage-transport">

@@ -186,7 +186,7 @@ function serveFromHeadCache(
               signal: abort.signal,
             });
             if ((up.status === 403 || up.status === 410) && attempt === 0) {
-              invalidate(videoId, quality);
+              invalidate(videoId, quality, true);
               const re = await resolve(videoId, quality);
               upstreamUrl = re.url;
               continue;
@@ -269,17 +269,26 @@ export async function streamAudio(req: Request, videoId: string, quality: Qualit
     if (rawRange) headers.Range = rawRange;
 
     const abort = new AbortController();
-    const upstream = await fetch(resolved.url, { headers, redirect: "follow", signal: abort.signal });
-
-    if (upstream.status === 403 || upstream.status === 410) {
-      invalidate(videoId, quality);
+    let upstream: Response;
+    try {
+      upstream = await fetch(resolved.url, { headers, redirect: "follow", signal: abort.signal });
+    } catch {
+      invalidate(videoId, quality, true);
       deleteCachedHead(key);
       if (attempt === 0) continue;
+      return new Response(
+        JSON.stringify({
+          error: "UPSTREAM_FAILED",
+          message: "Could not reach the audio stream source.",
+        }),
+        { status: 502, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } },
+      );
     }
 
     if (!upstream.ok && upstream.status !== 206) {
-      invalidate(videoId, quality);
+      invalidate(videoId, quality, true);
       deleteCachedHead(key);
+      if (attempt === 0) continue;
       return new Response(
         JSON.stringify({
           error: "UPSTREAM_FAILED",
@@ -395,20 +404,27 @@ export async function prewarmTrackHead(videoId: string, quality: Quality = "hifi
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
         const resolved = await resolve(videoId, quality);
-        const up = await fetch(resolved.url, {
-          headers: {
-            "User-Agent": BROWSER_UA,
-            Accept: "*/*",
-            Range: `bytes=0-${HEAD_BYTES - 1}`,
-          },
-          redirect: "follow",
-          signal: AbortSignal.timeout(12_000),
-        });
-        if ((up.status === 403 || up.status === 410) && attempt === 0) {
-          invalidate(videoId, quality);
-          continue;
+        let up: Response;
+        try {
+          up = await fetch(resolved.url, {
+            headers: {
+              "User-Agent": BROWSER_UA,
+              Accept: "*/*",
+              Range: `bytes=0-${HEAD_BYTES - 1}`,
+            },
+            redirect: "follow",
+            signal: AbortSignal.timeout(12_000),
+          });
+        } catch {
+          invalidate(videoId, quality, true);
+          if (attempt === 0) continue;
+          return false;
         }
-        if (!up.ok && up.status !== 206) return false;
+        if (!up.ok && up.status !== 206) {
+          invalidate(videoId, quality, true);
+          if (attempt === 0) continue;
+          return false;
+        }
         const totalBytes = parseTotalBytes(up);
         if (totalBytes <= 0) return false;
         const buf = new Uint8Array(await up.arrayBuffer());

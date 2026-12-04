@@ -61,9 +61,7 @@ function schedulePrewarm(trackIds: string[]): void {
     try {
       for (let i = 0; i < targets.length; i += 1) {
         if (i > 0) await new Promise((r) => setTimeout(r, PREWARM_GAP_MS));
-        const audioId = await resolveAudioId(targets[i]).catch(() => null);
-        if (!audioId) continue;
-        const ok = await prewarmTrackHead(audioId, "hifi").catch(() => false);
+        const ok = await prewarmTrackHead(targets[i], "hifi").catch(() => false);
         if (!ok) break;
       }
     } finally {
@@ -418,16 +416,15 @@ export async function handleRequest(req: Request): Promise<Response> {
         if (known) rememberMeta(known);
       }
 
-      const audioId = await resolveAudioId(id);
-      if (!isTrackCached(audioId, quality)) {
+      if (!isTrackCached(id, quality)) {
         const limited = checkResolveRateLimit(clientIp(req), id);
         if (limited) return limited;
       }
 
       if (known) {
         // Resolve in parallel with the player starting; cached URLs return instantly.
-        const resolved = await resolve(audioId, quality).catch(() => null);
-        if (resolved) void prewarmTrackHead(audioId, quality);
+        const resolved = await resolve(id, quality).catch(() => null);
+        if (resolved) void prewarmTrackHead(id, quality);
         return json({
           track: known,
           cached: true,
@@ -442,8 +439,8 @@ export async function handleRequest(req: Request): Promise<Response> {
         });
       }
 
-      const resolved = await resolve(audioId, quality);
-      void prewarmTrackHead(audioId, quality);
+      const resolved = await resolve(id, quality);
+      void prewarmTrackHead(id, quality);
       return json({
         track: known ?? resolved.track,
         quality: {
@@ -501,8 +498,7 @@ export async function handleRequest(req: Request): Promise<Response> {
         if (meta) rememberMeta(meta);
       }
 
-      const audioId = await resolveAudioId(id);
-      if (req.method === "HEAD") return headAudio(audioId, quality);
+      if (req.method === "HEAD") return headAudio(id, quality);
 
       const ip = clientIp(req);
       const chunkLimited = checkRateLimit("chunks", ip, 300, 60_000);
@@ -510,12 +506,12 @@ export async function handleRequest(req: Request): Promise<Response> {
 
       const range = (req.headers.get("range") || "").trim();
       const isInitial = !range || /^bytes=0-/i.test(range);
-      if (isInitial && !isTrackCached(audioId, quality)) {
+      if (isInitial && !isTrackCached(id, quality)) {
         const limited = checkResolveRateLimit(ip, id);
         if (limited) return limited;
       }
 
-      const res = await streamAudio(req, audioId, quality);
+      const res = await streamAudio(req, id, quality);
       if (url.searchParams.get("prefetch") !== "1") logSongPlay(req, id);
       return res;
     }

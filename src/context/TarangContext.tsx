@@ -14,6 +14,7 @@ import {
 } from "@/lib/store";
 import { buildJournalOnRepeat, buildJournalTopArtists, splitArtistNames, taste } from "@/lib/taste";
 import type {
+  AudioQualityInfo,
   JamMemberInfo,
   JamRoom,
   LyricLine,
@@ -161,6 +162,7 @@ interface TarangContextValue {
 
   // Lists & Playback
   current: Track | null;
+  audioQuality: AudioQualityInfo | null;
   loadingTrack: boolean;
   isPlaying: boolean;
   currentTime: number;
@@ -270,6 +272,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const [installVisible, setInstallVisible] = useState(true);
 
   const [current, setCurrent] = useState<Track | null>(null);
+  const [audioQuality, setAudioQuality] = useState<AudioQualityInfo | null>(null);
   const [loadingTrack, setLoadingTrack] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -1164,6 +1167,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       const cleanTrack = { ...track, thumbnail: upgradeThumbnail(track.thumbnail) };
       currentRef.current = cleanTrack;
       setCurrent(cleanTrack);
+      setAudioQuality(null);
       setLoadingTrack(true);
       const initPos = !jamOpts?.fromJam && resumePos && resumePos > 1 ? resumePos : 0;
       restorePosRef.current = 0;
@@ -1309,6 +1313,15 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           startAudioKeepalive();
           if (nextSlot === 0) unlockStandbyOnce();
           await audio.play();
+          void api<{ quality?: AudioQualityInfo | null }>(`/api/track?id=${encodeURIComponent(cleanTrack.id)}`)
+            .then((meta) => {
+              if (currentRef.current?.id === cleanTrack.id && meta?.quality) {
+                setAudioQuality(meta.quality);
+              }
+            })
+            .catch(() => {
+              /* non-blocking quality lookup */
+            });
           releasePrevSlot();
           stageNextForTrack();
           consecutiveErrorsRef.current = 0;
@@ -2514,6 +2527,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       installVisible,
       handleInstallClick,
       current,
+      audioQuality,
       loadingTrack,
       isPlaying,
       currentTime,
@@ -2592,6 +2606,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       installVisible,
       handleInstallClick,
       current,
+      audioQuality,
       loadingTrack,
       isPlaying,
       currentTime,

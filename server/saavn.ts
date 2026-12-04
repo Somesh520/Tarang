@@ -15,7 +15,14 @@ export function stripSaavnPrefix(id: string): string {
   return id.replace(/^(?:jsv|sv)_/, "");
 }
 
-const songCache = new TtlCache<{ track: Track; language: string }>(1500);
+type CachedSaavnSong = {
+  track: Track;
+  language: string;
+  encryptedMediaUrl?: string;
+  has320?: boolean;
+};
+
+const songCache = new TtlCache<CachedSaavnSong>(1500);
 const saavnToYtCache = new TtlCache<string>(1500);
 const saavnToYtInflight = new Map<string, Promise<string>>();
 const modulesCache = new TtlCache<{
@@ -76,7 +83,7 @@ function extractArtists(raw: any): string {
   return "Unknown artist";
 }
 
-export function normalizeSaavnSong(raw: any): { track: Track; language: string } | null {
+export function normalizeSaavnSong(raw: any): CachedSaavnSong | null {
   const rawId = typeof raw?.id === "string" ? raw.id.trim() : "";
   if (!rawId || !/^[A-Za-z0-9_-]{3,24}$/.test(rawId)) return null;
 
@@ -96,8 +103,24 @@ export function normalizeSaavnSong(raw: any): { track: Track; language: string }
     views: formatPlayCount(raw?.play_count),
   };
   const language = decodeEntities(raw?.language || raw?.more_info?.language || "hindi").toLowerCase() || "hindi";
-  songCache.set(track.id, { track, language }, 12 * 60 * 60 * 1000);
-  return { track, language };
+  const encryptedMediaUrl =
+    typeof raw?.more_info?.encrypted_media_url === "string" && raw.more_info.encrypted_media_url.trim()
+      ? raw.more_info.encrypted_media_url.trim()
+      : typeof raw?.encrypted_media_url === "string" && raw.encrypted_media_url.trim()
+        ? raw.encrypted_media_url.trim()
+        : undefined;
+  const has320 =
+    String(raw?.more_info?.["320kbps"] ?? raw?.["320kbps"] ?? "").toLowerCase() === "true";
+
+  const existing = songCache.get(track.id);
+  const entry: CachedSaavnSong = {
+    track,
+    language,
+    encryptedMediaUrl: encryptedMediaUrl ?? existing?.encryptedMediaUrl,
+    has320: encryptedMediaUrl ? has320 : existing?.has320,
+  };
+  songCache.set(track.id, entry, 12 * 60 * 60 * 1000);
+  return entry;
 }
 
 async function saavnCall(
@@ -149,16 +172,71 @@ export async function saavnSearch(query: string, limit = 24): Promise<Track[]> {
   return tracks;
 }
 
-export async function saavnSongDetails(id: string): Promise<{ track: Track; language: string } | null> {
+export async function saavnSongDetails(id: string): Promise<CachedSaavnSong | null> {
   const rawId = stripSaavnPrefix(id);
   const normalizedId = `jsv_${rawId}`;
   const cached = songCache.get(normalizedId);
-  if (cached) return cached;
+  if (cached?.encryptedMediaUrl) return cached;
 
   const data = await saavnCall("song.getDetails", { pids: rawId });
   const song = Array.isArray(data?.songs) ? data.songs[0] : data?.[rawId];
-  if (!song) return null;
+  if (!song) return cached ?? null;
   return normalizeSaavnSong(song);
+}
+
+export type SaavnStreamInfo = {
+  track: Track;
+  url: string;
+  bitrateKbps: number;
+  itag: string;
+  ext: string;
+  mime: string;
+  expiresAt: number;
+};
+
+export async function saavnResolveStream(
+  id: string,
+  preferDataSaver = false,
+): Promise<SaavnStreamInfo | null> {
+  const details = await saavnSongDetails(id);
+  if (!details?.encryptedMediaUrl) return null;
+
+  const requestedBitrate = preferDataSaver ? 96 : details.has320 === false ? 160 : 320;
+  const auth = await saavnCall("song.generateAuthToken", {
+    url: details.encryptedMediaUrl,
+    bitrate: String(requestedBitrate),
+  });
+  const authUrl = typeof auth?.auth_url === "string" ? auth.auth_url.trim() : "";
+  if (!authUrl || !/^https?:\/\//i.test(authUrl)) return null;
+
+  // Prefer unsigned aac.saavncdn.com (no 15-min signature expiry or Referer lock); keep original if different CDN host.
+  const isWebCdn = /^https?:\/\/web\.saavncdn\.com\//i.test(authUrl);
+  const url = isWebCdn
+    ? authUrl.replace(/^https?:\/\/web\.saavncdn\.com\//i, "https://aac.saavncdn.com/").split("?")[0]
+    : authUrl;
+
+  const bitrateMatch = url.match(/_(320|160|96|48|12)\.(?:mp4|m4a|aac)/i);
+  const bitrateKbps = bitrateMatch ? Number(bitrateMatch[1]) : requestedBitrate;
+
+  let expiresAt = Date.now() + 6 * 60 * 60 * 1000;
+  if (!isWebCdn) {
+    try {
+      const exp = Number(new URL(url).searchParams.get("Expires"));
+      if (Number.isFinite(exp) && exp > Date.now() / 1000) expiresAt = exp * 1000;
+    } catch {
+      /* keep default TTL */
+    }
+  }
+
+  return {
+    track: details.track,
+    url,
+    bitrateKbps,
+    itag: `saavn_${bitrateKbps}`,
+    ext: "m4a",
+    mime: "audio/mp4",
+    expiresAt,
+  };
 }
 
 export async function saavnRelated(id: string, limit = 20): Promise<Track[]> {

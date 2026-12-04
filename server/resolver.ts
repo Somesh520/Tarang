@@ -3,6 +3,7 @@ import { accessSync, constants, existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { TtlCache } from "./cache.ts";
 import { directEnabled, directOnly, directResolve } from "./innertube-player.ts";
+import { isSaavnTrackId, resolveSaavnToYoutubeId, saavnResolveStream } from "./saavn.ts";
 import type { Track } from "./youtube.ts";
 
 export type Quality = "hifi" | "data" | "aac";
@@ -15,7 +16,7 @@ export type Resolved = {
   bitrateKbps: number;
   ext: string;
   expiresAt: number;
-  source: "direct" | "ytdlp";
+  source: "jiosaavn" | "direct" | "ytdlp";
 };
 
 const YTDLP = process.env.YT_DLP_PATH || "yt-dlp";
@@ -106,6 +107,8 @@ const META_TEMPLATE = [
 
 const urlCache = new TtlCache<Resolved>(600);
 const metaCache = new TtlCache<Track>(2000);
+/** Tracks whose JioSaavn CDN stream failed upstream so retry jumps straight to YouTube. */
+const saavnFailedCache = new TtlCache<boolean>(500);
 /** A track that just failed fails fast for the next minute instead of re-hanging. */
 const failureCache = new TtlCache<{ code: string; message: string; detail?: string }>(500);
 const FAILURE_TTL = 45_000;
@@ -364,7 +367,7 @@ async function doResolveYtDlp(videoId: string, quality: Quality): Promise<Resolv
  * Direct InnerTube first (only when a PoToken provider is configured), then
  * yt-dlp. Whichever path succeeds is cached the same way.
  */
-async function doResolve(videoId: string, quality: Quality): Promise<Resolved> {
+async function doResolveYouTube(videoId: string, quality: Quality): Promise<Resolved> {
   if (directEnabled()) {
     const direct = await directResolve(videoId, quality);
     if (direct) {
@@ -404,6 +407,51 @@ async function doResolve(videoId: string, quality: Quality): Promise<Resolved> {
   }
 
   return doResolveYtDlp(videoId, quality);
+}
+
+/**
+ * Primary JioSaavn 320 kbps AAC for `jsv_` catalog tracks, falling back to
+ * YouTube audio resolution seamlessly when JioSaavn is unavailable or refused.
+ */
+async function doResolve(id: string, quality: Quality): Promise<Resolved> {
+  const key = `${id}:${quality}`;
+
+  if (isSaavnTrackId(id)) {
+    if (!saavnFailedCache.get(key)) {
+      try {
+        const saavn = await saavnResolveStream(id, quality === "data");
+        if (saavn?.url) {
+          const resolved: Resolved = {
+            track: saavn.track,
+            url: saavn.url,
+            itag: saavn.itag,
+            mime: saavn.mime,
+            bitrateKbps: saavn.bitrateKbps,
+            ext: saavn.ext,
+            expiresAt: saavn.expiresAt,
+            source: "jiosaavn",
+          };
+          metaCache.set(id, saavn.track, 24 * 60 * 60 * 1000);
+          urlCache.set(key, resolved, Math.max(60_000, resolved.expiresAt - Date.now() - 5 * 60 * 1000));
+          return resolved;
+        }
+      } catch (err) {
+        console.warn(`[resolver] JioSaavn resolve failed for ${id}, falling back to YouTube:`, (err as Error)?.message || err);
+      }
+    }
+
+    const knownMeta = metaCache.get(id);
+    const ytId = await resolveSaavnToYoutubeId(id, knownMeta);
+    const ytResolved = await doResolveYouTube(ytId, quality);
+    const bridged: Resolved = {
+      ...ytResolved,
+      track: knownMeta ?? ytResolved.track,
+    };
+    urlCache.set(key, bridged, Math.max(60_000, bridged.expiresAt - Date.now() - 5 * 60 * 1000));
+    return bridged;
+  }
+
+  return doResolveYouTube(id, quality);
 }
 
 export function isTrackCached(videoId: string, quality: Quality = "hifi"): boolean {
@@ -460,10 +508,15 @@ export async function resolve(videoId: string, quality: Quality = "hifi"): Promi
   }
 }
 
-export function invalidate(videoId: string, quality?: Quality): void {
-  if (quality) urlCache.delete(`${videoId}:${quality}`);
-  else {
-    for (const q of ["hifi", "data", "aac"] as Quality[]) urlCache.delete(`${videoId}:${q}`);
+export function invalidate(videoId: string, quality?: Quality, fallbackFromPrimary = false): void {
+  const qs = quality ? [quality] : (["hifi", "data", "aac"] as Quality[]);
+  for (const q of qs) {
+    const key = `${videoId}:${q}`;
+    const existing = urlCache.get(key);
+    urlCache.delete(key);
+    if (fallbackFromPrimary && isSaavnTrackId(videoId) && (!existing || existing.source === "jiosaavn")) {
+      saavnFailedCache.set(key, true, 15 * 60_000);
+    }
   }
 }
 

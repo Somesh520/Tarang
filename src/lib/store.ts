@@ -1,4 +1,4 @@
-import type { LyricLine, LyricWordTiming, StoreState, Track } from "./types";
+import type { AudioQualityInfo, LyricLine, LyricWordTiming, StoreState, Track } from "./types";
 
 export const LS_KEY = "tarang.v1";
 export const AUDIO_CACHE = "tarang-audio-v1";
@@ -15,6 +15,21 @@ export const defaultStore = (): StoreState => ({
   shuffle: false,
   muted: false,
 });
+
+export function formatAudioQuality(
+  quality: AudioQualityInfo | null | undefined,
+): { label: string; title: string; hifi: boolean } | null {
+  if (!quality || !quality.bitrateKbps || quality.bitrateKbps <= 0) return null;
+  const ext = String(quality.ext || "").toLowerCase();
+  const codec = ext === "webm" ? "OPUS" : ext === "m4a" ? "AAC" : ext.toUpperCase() || "AUDIO";
+  const srcLabel = quality.source === "jiosaavn" ? "JioSaavn" : "YouTube";
+  const hifi = quality.bitrateKbps >= 256;
+  return {
+    label: `${quality.bitrateKbps}k ${codec}`,
+    title: `${quality.bitrateKbps} kbps ${codec} · ${srcLabel}`,
+    hifi,
+  };
+}
 
 export function loadStore(): StoreState {
   if (typeof window === "undefined") return defaultStore();
