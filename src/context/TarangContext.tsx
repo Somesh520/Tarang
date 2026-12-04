@@ -39,6 +39,33 @@ export const HOME_QUICK = [
 
 const LAST_PLAYED_KEY = "tarang.last.v1";
 
+function buildSilentWavDataUri(): string {
+  // 44-byte WAV header + 160 bytes of 8-bit unsigned 0x80 PCM silence (20 ms @ 8 kHz)
+  const samples = 160;
+  const buf = new ArrayBuffer(44 + samples);
+  const view = new DataView(buf);
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i += 1) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + samples, true);
+  writeStr(8, "WAVEfmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, 8000, true);
+  view.setUint32(28, 8000, true);
+  view.setUint16(32, 1, true);
+  view.setUint16(34, 8, true);
+  writeStr(36, "data");
+  view.setUint32(40, samples, true);
+  new Uint8Array(buf, 44).fill(0x80);
+  let bin = "";
+  const bytes = new Uint8Array(buf);
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return `data:audio/wav;base64,${btoa(bin)}`;
+}
+
 function saveLastPlayback(track: Track | null, position: number) {
   if (typeof window === "undefined" || !track?.id) return;
   try {
@@ -278,13 +305,15 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   }));
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioPoolRef = useRef<[HTMLAudioElement, HTMLAudioElement] | null>(null);
+  const activeSlotRef = useRef<0 | 1>(0);
+  const standbyUnlockedRef = useRef(false);
+  const standbyUnlockingRef = useRef(false);
+  const stagedTrackRef = useRef<{ slot: 0 | 1; trackId: string } | null>(null);
   const keepaliveCtxRef = useRef<AudioContext | null>(null);
   const keepaliveRunningRef = useRef(false);
   const transitioningAudioRef = useRef(false);
   const lastMediaPosUpdateRef = useRef(0);
-  const preloadedNextRef = useRef<{ id: string; blobUrl: string } | null>(null);
-  const preloadStartedIdRef = useRef<string | null>(null);
-  const preloadAbortRef = useRef<AbortController | null>(null);
   const upcomingTrackRef = useRef<Track | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -857,25 +886,6 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     [fetchRecommendations],
   );
 
-  const prewarmTrackOnServer = useCallback((track: Track | null | undefined) => {
-    if (!track?.id) return;
-    upcomingTrackRef.current = track;
-    fetch(`/api/track?id=${encodeURIComponent(track.id)}`).catch(() => {});
-  }, []);
-
-  const clearPreloadedAudio = useCallback((keepId?: string) => {
-    const existing = preloadedNextRef.current;
-    if (existing && existing.id !== keepId) {
-      URL.revokeObjectURL(existing.blobUrl);
-      preloadedNextRef.current = null;
-    }
-    if (preloadAbortRef.current && preloadStartedIdRef.current !== keepId) {
-      preloadAbortRef.current.abort();
-      preloadAbortRef.current = null;
-      preloadStartedIdRef.current = null;
-    }
-  }, []);
-
   const startAudioKeepalive = useCallback(() => {
     try {
       const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -887,8 +897,8 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         const gain = ctx.createGain();
         osc.type = "sine";
         osc.frequency.value = 18;
-        // Inaudible -96 dB floor keeps Chromium Android's background MediaSession & network sockets active between tracks
-        gain.gain.value = 0.000015;
+        // ~ -70 dB (~10 LSB in 16-bit PCM): inaudible to ears, yet prevents Android HAL from marking the sink silent
+        gain.gain.value = 0.0003;
         osc.connect(gain);
         gain.connect(ctx.destination);
         osc.start();
@@ -911,57 +921,97 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const preloadUpcomingAudio = useCallback(
+  const stageUpcomingOnStandby = useCallback((track: Track | null | undefined) => {
+    if (!track?.id) return;
+    upcomingTrackRef.current = track;
+    if (standbyUnlockingRef.current) return;
+    const pool = audioPoolRef.current;
+    if (!pool) return;
+    const standbySlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
+    const standby = pool[standbySlot];
+    if (
+      stagedTrackRef.current?.slot === standbySlot &&
+      stagedTrackRef.current?.trackId === track.id &&
+      !standby.error
+    ) {
+      return;
+    }
+    stagedTrackRef.current = { slot: standbySlot, trackId: track.id };
+    standby.preload = "auto";
+    standby.muted = storeRef.current.muted;
+    standby.volume = storeRef.current.muted ? 0 : storeRef.current.volume;
+    standby.src = `/api/stream?id=${encodeURIComponent(track.id)}&prefetch=1`;
+    standby.load();
+  }, []);
+
+  const unlockStandbyOnce = useCallback(() => {
+    if (standbyUnlockedRef.current || standbyUnlockingRef.current) return;
+    const pool = audioPoolRef.current;
+    if (!pool) return;
+    const standbySlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
+    const standby = pool[standbySlot];
+    standbyUnlockingRef.current = true;
+    standby.muted = true;
+    standby.volume = 0;
+    standby.src = buildSilentWavDataUri();
+    standby
+      .play()
+      .then(() => {
+        standby.pause();
+        standbyUnlockedRef.current = true;
+        standbyUnlockingRef.current = false;
+        standby.muted = storeRef.current.muted;
+        standby.volume = storeRef.current.muted ? 0 : storeRef.current.volume;
+        standby.removeAttribute("src");
+        standby.load();
+        if (upcomingTrackRef.current) {
+          stageUpcomingOnStandby(upcomingTrackRef.current);
+        }
+      })
+      .catch(() => {
+        standbyUnlockingRef.current = false;
+        standby.muted = storeRef.current.muted;
+        standby.volume = storeRef.current.muted ? 0 : storeRef.current.volume;
+      });
+  }, [stageUpcomingOnStandby]);
+
+  const prewarmTrackOnServer = useCallback(
     (track: Track | null | undefined) => {
       if (!track?.id) return;
-      if (preloadedNextRef.current?.id === track.id || preloadStartedIdRef.current === track.id) return;
-      clearPreloadedAudio(track.id);
-      const ac = new AbortController();
-      preloadAbortRef.current = ac;
-      preloadStartedIdRef.current = track.id;
-      const targetId = track.id;
-      fetch(`/api/stream?id=${encodeURIComponent(targetId)}&prefetch=1`, { signal: ac.signal })
-        .then(async (res) => {
-          if (!res.ok) {
-            if (preloadStartedIdRef.current === targetId) preloadStartedIdRef.current = null;
-            return null;
-          }
-          const blob = await res.blob();
-          if (ac.signal.aborted || !blob.size) {
-            if (preloadStartedIdRef.current === targetId) preloadStartedIdRef.current = null;
-            return null;
-          }
-          const blobUrl = URL.createObjectURL(blob);
-          if (preloadedNextRef.current && preloadedNextRef.current.id !== targetId) {
-            URL.revokeObjectURL(preloadedNextRef.current.blobUrl);
-          }
-          preloadedNextRef.current = { id: targetId, blobUrl };
-          return blobUrl;
-        })
-        .catch(() => {
-          if (preloadStartedIdRef.current === targetId) preloadStartedIdRef.current = null;
-          return null;
-        });
+      upcomingTrackRef.current = track;
+      fetch(`/api/track?id=${encodeURIComponent(track.id)}`).catch(() => {});
+      stageUpcomingOnStandby(track);
     },
-    [clearPreloadedAudio],
+    [stageUpcomingOnStandby],
   );
 
   const prepareNextRecommendation = useCallback(
     (seed: Track) => {
       const token = ++recTokenRef.current;
       recSeedIdRef.current = seed.id;
-      recPromiseRef.current = findNextRecommendation(seed)
+      const raced = Promise.race([
+        findNextRecommendation(seed),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 10_000)),
+      ]);
+      recPromiseRef.current = raced
         .then((track) => {
-          if (token === recTokenRef.current && currentRef.current?.id === seed.id) {
-            prewarmTrackOnServer(track);
-            if (track) preloadUpcomingAudio(track);
-            return track;
+          const fallback =
+            track ?? memoryTracks().find((t) => t?.id && t.id !== seed.id) ?? null;
+          if (token === recTokenRef.current && currentRef.current?.id === seed.id && fallback) {
+            prewarmTrackOnServer(fallback);
+            return fallback;
           }
           return null;
         })
-        .catch(() => null);
+        .catch(() => {
+          const fallback = memoryTracks().find((t) => t?.id && t.id !== seed.id) ?? null;
+          if (token === recTokenRef.current && currentRef.current?.id === seed.id && fallback) {
+            prewarmTrackOnServer(fallback);
+          }
+          return fallback;
+        });
     },
-    [findNextRecommendation, preloadUpcomingAudio, prewarmTrackOnServer],
+    [findNextRecommendation, memoryTracks, prewarmTrackOnServer],
   );
 
   const finalizeSession = useCallback(() => {
@@ -1016,8 +1066,8 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       jamOpts: { fromJam?: boolean; jamPlaying?: boolean; jamPos?: number } | null = null,
       resumePos?: number,
     ) => {
-      const audio = audioRef.current;
-      if (!track || !audio) return;
+      const pool = audioPoolRef.current;
+      if (!track || !pool) return;
       if (!fromRecommendation) {
         advanceTokenRef.current += 1;
         advancingRef.current = false;
@@ -1036,23 +1086,37 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       setBufferedPct(0);
       saveLastPlayback(cleanTrack, initPos);
 
-      const activeList = activeListRef.current;
-      if (activeList && activeList.tracks.length > 1) {
-        const upcoming = activeList.tracks[(activeList.index + 1) % activeList.tracks.length];
-        if (upcoming && upcoming.id !== cleanTrack.id) prewarmTrackOnServer(upcoming);
-      } else {
-        prepareNextRecommendation(cleanTrack);
-      }
-      if (lyricsOpenRef.current) {
-        void loadLyricsForTrack(cleanTrack);
-      }
-
       const j = jamRef.current;
       if (j.active && !jamOpts?.fromJam) {
         j.cueTrackId = cleanTrack.id;
         void broadcastJamUpdate("cue", { track: cleanTrack, playing: false, position: 0 });
       } else {
         j.cueTrackId = null;
+      }
+
+      const jamCuePaused = Boolean(jamOpts?.fromJam && jamOpts.jamPlaying === false);
+      if (!jamCuePaused) beginTransitionBridge();
+
+      // Decide which slot plays cleanTrack: swap to standby so activeAudio isn't torn down mid-transition
+      const prevSlot = activeSlotRef.current;
+      const prevAudio = pool[prevSlot];
+      const nextSlot: 0 | 1 = prevAudio.getAttribute("src") ? (prevSlot === 0 ? 1 : 0) : prevSlot;
+      const audio = pool[nextSlot];
+      const isPreStaged =
+        nextSlot !== prevSlot &&
+        stagedTrackRef.current?.slot === nextSlot &&
+        stagedTrackRef.current?.trackId === cleanTrack.id &&
+        !audio.error &&
+        audio.readyState >= 1;
+
+      activeSlotRef.current = nextSlot;
+      audioRef.current = audio;
+      stagedTrackRef.current = null;
+      audio.muted = storeRef.current.muted;
+      audio.volume = storeRef.current.muted ? 0 : storeRef.current.volume;
+
+      if (!isPreStaged) {
+        audio.src = `/api/stream?id=${encodeURIComponent(cleanTrack.id)}`;
       }
 
       if (watchdogRef.current) clearTimeout(watchdogRef.current);
@@ -1072,9 +1136,6 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         j.needsFirstSync = false;
       }
 
-      const jamCuePaused = Boolean(jamOpts?.fromJam && jamOpts.jamPlaying === false);
-      if (!jamCuePaused) beginTransitionBridge();
-
       // Pre-set MediaSession metadata immediately so Android lockscreen updates seamlessly without dropping notification
       if ("mediaSession" in navigator) {
         try {
@@ -1090,26 +1151,45 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      const preloaded = preloadedNextRef.current;
-      const hasPreloaded = Boolean(preloaded && preloaded.id === cleanTrack.id);
-      const streamUrl = hasPreloaded && preloaded ? preloaded.blobUrl : `/api/stream?id=${encodeURIComponent(cleanTrack.id)}`;
-      if (!hasPreloaded) {
-        clearPreloadedAudio();
+      const releasePrevSlot = () => {
+        if (nextSlot !== prevSlot && prevAudio.getAttribute("src")) {
+          prevAudio.pause();
+          prevAudio.removeAttribute("src");
+          prevAudio.load();
+        }
+      };
+
+      const stageNextForTrack = () => {
+        const activeList = activeListRef.current;
+        if (activeList && activeList.tracks.length > 1) {
+          const upcoming = activeList.tracks[(activeList.index + 1) % activeList.tracks.length];
+          if (upcoming && upcoming.id !== cleanTrack.id) prewarmTrackOnServer(upcoming);
+        } else {
+          prepareNextRecommendation(cleanTrack);
+        }
+      };
+
+      if (lyricsOpenRef.current) {
+        void loadLyricsForTrack(cleanTrack);
       }
 
-      audio.src = streamUrl;
       try {
         if (jamCuePaused) {
           endTransitionBridge();
           pauseAudioKeepalive();
+          releasePrevSlot();
           j.applyingRemote = true;
           audio.pause();
           setTimeout(() => {
             j.applyingRemote = false;
           }, 150);
+          stageNextForTrack();
         } else {
           startAudioKeepalive();
+          if (nextSlot === 0) unlockStandbyOnce();
           await audio.play();
+          releasePrevSlot();
+          stageNextForTrack();
           consecutiveErrorsRef.current = 0;
           taste.record("play", cleanTrack);
           sessionRef.current = { track: cleanTrack, startedAt: Date.now() };
@@ -1123,6 +1203,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         if (err && err.name === "NotAllowedError" && j.active) {
           endTransitionBridge();
           pauseAudioKeepalive();
+          releasePrevSlot();
           j.needsGesture = true;
           syncJamSnapshot();
           toast("Tap “Tap to sync audio” to listen with the Jam", "ok");
@@ -1132,7 +1213,12 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
             try {
               await new Promise((r) => setTimeout(r, waitMs));
               if (currentRef.current?.id !== cleanTrack.id) break;
+              if (audio.error) {
+                audio.src = `/api/stream?id=${encodeURIComponent(cleanTrack.id)}`;
+              }
               await audio.play();
+              releasePrevSlot();
+              stageNextForTrack();
               consecutiveErrorsRef.current = 0;
               playedAfterRetry = true;
               break;
@@ -1141,6 +1227,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
             }
           }
           if (!playedAfterRetry && currentRef.current?.id === cleanTrack.id) {
+            releasePrevSlot();
             endTransitionBridge();
             if (err.name !== "NotAllowedError" && consecutiveErrorsRef.current < 3) {
               consecutiveErrorsRef.current += 1;
@@ -1158,7 +1245,6 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     [
       beginTransitionBridge,
       broadcastJamUpdate,
-      clearPreloadedAudio,
       endTransitionBridge,
       finalizeSession,
       loadLyricsForTrack,
@@ -1169,6 +1255,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       startAudioKeepalive,
       syncJamSnapshot,
       toast,
+      unlockStandbyOnce,
     ],
   );
 
@@ -1588,21 +1675,27 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     }
   }, [hydrated, joinJam, saveJamSession, toast]);
 
-  // Create & wire single <audio> element once + pre-buffer next track Blob for zero-gap screen-off playback
+  // Create & wire dual <audio> ping-pong pool for zero-gap screen-off playback without Blob revocations
   useEffect(() => {
-    const audio = new Audio();
-    audio.preload = "auto";
-    audio.volume = storeRef.current.muted ? 0 : storeRef.current.volume;
-    audio.muted = storeRef.current.muted;
-    audioRef.current = audio;
+    const createEl = () => {
+      const el = new Audio();
+      el.preload = "auto";
+      el.volume = storeRef.current.muted ? 0 : storeRef.current.volume;
+      el.muted = storeRef.current.muted;
+      return el;
+    };
+    const pool: [HTMLAudioElement, HTMLAudioElement] = [createEl(), createEl()];
+    audioPoolRef.current = pool;
+    activeSlotRef.current = 0;
+    audioRef.current = pool[0];
 
-    const syncMediaPosition = (dur: number, cur: number) => {
+    const syncMediaPosition = (el: HTMLAudioElement, dur: number, cur: number) => {
       if (!("mediaSession" in navigator) || typeof navigator.mediaSession.setPositionState !== "function") return;
       if (!Number.isFinite(dur) || dur <= 0 || !Number.isFinite(cur) || cur < 0) return;
       try {
         navigator.mediaSession.setPositionState({
           duration: dur,
-          playbackRate: audio.playbackRate || 1,
+          playbackRate: el.playbackRate || 1,
           position: Math.min(cur, dur),
         });
       } catch {
@@ -1610,154 +1703,187 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
-    const updateProgress = () => {
-      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : currentRef.current?.duration || 0;
-      const cur = Math.min(audio.currentTime || 0, dur || audio.currentTime || 0);
-      setCurrentTime(cur);
-      setDuration(dur);
-      if (currentRef.current && audio.getAttribute("src") && !audio.paused) {
-        if ((cur >= 2 || (dur > 0 && cur >= dur * 0.25)) && upcomingTrackRef.current) {
-          preloadUpcomingAudio(upcomingTrackRef.current);
-        }
-        const now = Date.now();
-        if (now - lastMediaPosUpdateRef.current >= 2500) {
-          lastMediaPosUpdateRef.current = now;
-          syncMediaPosition(dur, cur);
-        }
-        if (now - lastSavedPosAtRef.current >= 4500) {
-          lastSavedPosAtRef.current = now;
-          saveLastPlayback(currentRef.current, cur);
-        }
-      }
-      if (audio.buffered.length && dur) {
-        const end = audio.buffered.end(audio.buffered.length - 1);
-        setBufferedPct(Math.min(100, (end / dur) * 100));
-      } else {
-        setBufferedPct(0);
-      }
-    };
+    const cleanupFns = pool.map((el, slot) => {
+      const slotIdx = slot as 0 | 1;
+      const isActive = () => el === audioRef.current;
 
-    const onLoadedMetadata = () => {
-      if (watchdogRef.current) clearTimeout(watchdogRef.current);
-      setLoadingTrack(false);
-      const j = jamRef.current;
-      if (j.active && j.pendingSeek != null) {
-        const target = expectedJamPos() + (j.playing ? 0.12 : 0);
-        j.pendingSeek = null;
-        applyRemoteSeek(target);
-      } else if (pendingResumePosRef.current != null) {
-        const target = pendingResumePosRef.current;
-        pendingResumePosRef.current = null;
-        if (Number.isFinite(target) && target > 0) {
-          const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : currentRef.current?.duration || 0;
-          audio.currentTime = dur > 2 ? Math.min(target, dur - 1.5) : target;
+      const updateProgress = () => {
+        if (!isActive()) return;
+        const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : currentRef.current?.duration || 0;
+        const cur = Math.min(el.currentTime || 0, dur || el.currentTime || 0);
+        setCurrentTime(cur);
+        setDuration(dur);
+        if (currentRef.current && el.getAttribute("src") && !el.paused) {
+          if (cur >= 2 && upcomingTrackRef.current && stagedTrackRef.current?.trackId !== upcomingTrackRef.current.id) {
+            stageUpcomingOnStandby(upcomingTrackRef.current);
+          }
+          const now = Date.now();
+          if (now - lastMediaPosUpdateRef.current >= 2500) {
+            lastMediaPosUpdateRef.current = now;
+            syncMediaPosition(el, dur, cur);
+          }
+          if (now - lastSavedPosAtRef.current >= 4500) {
+            lastSavedPosAtRef.current = now;
+            saveLastPlayback(currentRef.current, cur);
+          }
         }
-      }
-      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : currentRef.current?.duration || 0;
-      syncMediaPosition(dur, audio.currentTime || 0);
-      updateProgress();
-    };
-
-    const onPlay = () => {
-      setIsPlaying(true);
-      startAudioKeepalive();
-      const j = jamRef.current;
-      if (j.active && j.needsGesture && currentRef.current?.id === j.track?.id) {
-        j.needsGesture = false;
-        syncJamSnapshot();
-        applyRemoteSeek(expectedJamPos() + 0.12);
-      }
-      if ("mediaSession" in navigator) {
-        try {
-          navigator.mediaSession.playbackState = "playing";
-        } catch {
-          /* ignore */
+        if (el.buffered.length && dur) {
+          const end = el.buffered.end(el.buffered.length - 1);
+          setBufferedPct(Math.min(100, (end / dur) * 100));
+        } else {
+          setBufferedPct(0);
         }
-      }
-    };
+      };
 
-    const onPause = () => {
-      // Ignore intermediate browser pause events fired while switching tracks or transitioning on track end
-      if (transitioningAudioRef.current || audio.ended) return;
-      setIsPlaying(false);
-      pauseAudioKeepalive();
-      if (audio.playbackRate !== 1) audio.playbackRate = 1;
-      if (currentRef.current && audio.getAttribute("src")) {
-        saveLastPlayback(currentRef.current, audio.currentTime || 0);
-      }
-      if ("mediaSession" in navigator) {
-        try {
-          navigator.mediaSession.playbackState = "paused";
-        } catch {
-          /* ignore */
+      const onLoadedMetadata = () => {
+        if (!isActive()) return;
+        if (watchdogRef.current) clearTimeout(watchdogRef.current);
+        setLoadingTrack(false);
+        const j = jamRef.current;
+        if (j.active && j.pendingSeek != null) {
+          const target = expectedJamPos() + (j.playing ? 0.12 : 0);
+          j.pendingSeek = null;
+          applyRemoteSeek(target);
+        } else if (pendingResumePosRef.current != null) {
+          const target = pendingResumePosRef.current;
+          pendingResumePosRef.current = null;
+          if (Number.isFinite(target) && target > 0) {
+            const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : currentRef.current?.duration || 0;
+            el.currentTime = dur > 2 ? Math.min(target, dur - 1.5) : target;
+          }
         }
-      }
-    };
+        const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : currentRef.current?.duration || 0;
+        syncMediaPosition(el, dur, el.currentTime || 0);
+        updateProgress();
+      };
 
-    const onPlaying = () => {
-      consecutiveErrorsRef.current = 0;
-      endTransitionBridge();
-      if (watchdogRef.current) clearTimeout(watchdogRef.current);
-      setLoadingTrack(false);
-      setIsPlaying(true);
-      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : currentRef.current?.duration || 0;
-      syncMediaPosition(dur, audio.currentTime || 0);
-      const j = jamRef.current;
-      if (j.active && currentRef.current?.id === j.track?.id) {
-        if (j.cueTrackId === currentRef.current?.id) {
-          j.cueTrackId = null;
-          void broadcastJamUpdate("play", { track: currentRef.current, playing: true, position: audio.currentTime || 0 });
-        } else if (!j.applyingRemote && j.needsFirstSync) {
-          j.needsFirstSync = false;
-          syncJamPlayback(true);
+      const onPlay = () => {
+        if (!isActive()) return;
+        setIsPlaying(true);
+        startAudioKeepalive();
+        const j = jamRef.current;
+        if (j.active && j.needsGesture && currentRef.current?.id === j.track?.id) {
+          j.needsGesture = false;
+          syncJamSnapshot();
+          applyRemoteSeek(expectedJamPos() + 0.12);
         }
-      }
-    };
+        if ("mediaSession" in navigator) {
+          try {
+            navigator.mediaSession.playbackState = "playing";
+          } catch {
+            /* ignore */
+          }
+        }
+      };
 
-    const onEnded = () => {
-      if (sessionRef.current) {
-        taste.record("complete", sessionRef.current.track, { ratio: 1 });
-        sessionRef.current = null;
-      }
-      const j = jamRef.current;
-      if (j.active && j.hostId && j.hostId !== j.clientId) return;
-      beginTransitionBridge();
-      void nextTrackRef.current(true);
-    };
+      const onPause = () => {
+        if (!isActive()) return;
+        // Ignore intermediate browser pause events fired while switching tracks or transitioning on track end
+        if (transitioningAudioRef.current || el.ended) return;
+        setIsPlaying(false);
+        pauseAudioKeepalive();
+        if (el.playbackRate !== 1) el.playbackRate = 1;
+        if (currentRef.current && el.getAttribute("src")) {
+          saveLastPlayback(currentRef.current, el.currentTime || 0);
+        }
+        if ("mediaSession" in navigator) {
+          try {
+            navigator.mediaSession.playbackState = "paused";
+          } catch {
+            /* ignore */
+          }
+        }
+      };
 
-    const onError = () => {
-      if (watchdogRef.current) clearTimeout(watchdogRef.current);
-      setLoadingTrack(false);
-      const track = currentRef.current;
-      if (!track) {
+      const onPlaying = () => {
+        if (!isActive()) return;
+        consecutiveErrorsRef.current = 0;
         endTransitionBridge();
-        return;
-      }
-      const j = jamRef.current;
-      if (j.active && j.hostId && j.hostId !== j.clientId) {
-        endTransitionBridge();
-        toast("Couldn't stream Jam track on this device.", "err");
-        return;
-      }
-      consecutiveErrorsRef.current += 1;
-      if (consecutiveErrorsRef.current > 4) {
-        endTransitionBridge();
-        toast("Playback paused after repeated network errors.", "err");
-        return;
-      }
-      beginTransitionBridge();
-      toast("Couldn't play this track. Skipping.", "err");
-      void nextTrackRef.current(true, true);
-    };
+        if (watchdogRef.current) clearTimeout(watchdogRef.current);
+        setLoadingTrack(false);
+        setIsPlaying(true);
+        const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : currentRef.current?.duration || 0;
+        syncMediaPosition(el, dur, el.currentTime || 0);
+        const j = jamRef.current;
+        if (j.active && currentRef.current?.id === j.track?.id) {
+          if (j.cueTrackId === currentRef.current?.id) {
+            j.cueTrackId = null;
+            void broadcastJamUpdate("play", { track: currentRef.current, playing: true, position: el.currentTime || 0 });
+          } else if (!j.applyingRemote && j.needsFirstSync) {
+            j.needsFirstSync = false;
+            syncJamPlayback(true);
+          }
+        }
+      };
 
-    audio.addEventListener("loadedmetadata", onLoadedMetadata);
-    audio.addEventListener("timeupdate", updateProgress);
-    audio.addEventListener("progress", updateProgress);
-    audio.addEventListener("play", onPlay);
-    audio.addEventListener("pause", onPause);
-    audio.addEventListener("playing", onPlaying);
-    audio.addEventListener("ended", onEnded);
-    audio.addEventListener("error", onError);
+      const onEnded = () => {
+        if (!isActive()) return;
+        if (sessionRef.current) {
+          taste.record("complete", sessionRef.current.track, { ratio: 1 });
+          sessionRef.current = null;
+        }
+        const j = jamRef.current;
+        if (j.active && j.hostId && j.hostId !== j.clientId) return;
+        beginTransitionBridge();
+        void nextTrackRef.current(true);
+      };
+
+      const onError = () => {
+        // Ignore standby unlock/clear errors; if standby preload errored, clear marker so it can retry
+        if (!isActive()) {
+          if (stagedTrackRef.current?.slot === slotIdx) {
+            stagedTrackRef.current = null;
+          }
+          return;
+        }
+        if (watchdogRef.current) clearTimeout(watchdogRef.current);
+        setLoadingTrack(false);
+        const track = currentRef.current;
+        if (!track) {
+          endTransitionBridge();
+          return;
+        }
+        const j = jamRef.current;
+        if (j.active && j.hostId && j.hostId !== j.clientId) {
+          endTransitionBridge();
+          toast("Couldn't stream Jam track on this device.", "err");
+          return;
+        }
+        consecutiveErrorsRef.current += 1;
+        if (consecutiveErrorsRef.current > 4) {
+          endTransitionBridge();
+          pauseAudioKeepalive();
+          toast("Playback paused after repeated network errors.", "err");
+          return;
+        }
+        beginTransitionBridge();
+        toast("Couldn't play this track. Skipping.", "err");
+        void nextTrackRef.current(true, true);
+      };
+
+      el.addEventListener("loadedmetadata", onLoadedMetadata);
+      el.addEventListener("timeupdate", updateProgress);
+      el.addEventListener("progress", updateProgress);
+      el.addEventListener("play", onPlay);
+      el.addEventListener("pause", onPause);
+      el.addEventListener("playing", onPlaying);
+      el.addEventListener("ended", onEnded);
+      el.addEventListener("error", onError);
+
+      return () => {
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+        el.removeEventListener("loadedmetadata", onLoadedMetadata);
+        el.removeEventListener("timeupdate", updateProgress);
+        el.removeEventListener("progress", updateProgress);
+        el.removeEventListener("play", onPlay);
+        el.removeEventListener("pause", onPause);
+        el.removeEventListener("playing", onPlaying);
+        el.removeEventListener("ended", onEnded);
+        el.removeEventListener("error", onError);
+      };
+    });
 
     return () => {
       endTransitionBridge();
@@ -1766,19 +1892,11 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         void keepaliveCtxRef.current.close().catch(() => {});
         keepaliveCtxRef.current = null;
       }
-      clearPreloadedAudio();
-      audio.pause();
-      audio.src = "";
-      audio.removeEventListener("loadedmetadata", onLoadedMetadata);
-      audio.removeEventListener("timeupdate", updateProgress);
-      audio.removeEventListener("progress", updateProgress);
-      audio.removeEventListener("play", onPlay);
-      audio.removeEventListener("pause", onPause);
-      audio.removeEventListener("playing", onPlaying);
-      audio.removeEventListener("ended", onEnded);
-      audio.removeEventListener("error", onError);
+      cleanupFns.forEach((fn) => fn());
+      audioPoolRef.current = null;
+      audioRef.current = null;
     };
-  }, [applyRemoteSeek, beginTransitionBridge, broadcastJamUpdate, clearPreloadedAudio, endTransitionBridge, expectedJamPos, pauseAudioKeepalive, preloadUpcomingAudio, startAudioKeepalive, syncJamPlayback, syncJamSnapshot, toast]);
+  }, [applyRemoteSeek, beginTransitionBridge, broadcastJamUpdate, endTransitionBridge, expectedJamPos, pauseAudioKeepalive, stageUpcomingOnStandby, startAudioKeepalive, syncJamPlayback, syncJamSnapshot, toast]);
 
   // Update MediaSession metadata when track changes
   useEffect(() => {
@@ -1901,10 +2019,10 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const setVolume = useCallback(
     (vol: number) => {
       const clamped = Math.max(0, Math.min(1, vol));
-      if (audioRef.current) {
-        audioRef.current.volume = clamped;
-        audioRef.current.muted = false;
-      }
+      audioPoolRef.current?.forEach((el) => {
+        el.volume = clamped;
+        el.muted = false;
+      });
       updateStore((prev) => ({ ...prev, volume: clamped, muted: clamped === 0 }));
     },
     [updateStore],
@@ -1912,7 +2030,9 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
 
   const toggleMute = useCallback(() => {
     const nextMuted = !storeRef.current.muted;
-    if (audioRef.current) audioRef.current.muted = nextMuted;
+    audioPoolRef.current?.forEach((el) => {
+      el.muted = nextMuted;
+    });
     updateStore((prev) => ({ ...prev, muted: nextMuted }));
   }, [updateStore]);
 

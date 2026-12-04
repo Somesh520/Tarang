@@ -1,4 +1,4 @@
-const CACHE_NAME = "tarang-shell-v17";
+const CACHE_NAME = "tarang-shell-v18";
 const AUDIO_CACHE = "tarang-audio-v1";
 const MAINTENANCE_URL = "/maintenance.html";
 const APP_SHELL = [
