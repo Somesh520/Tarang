@@ -346,6 +346,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const queueRef = useRef<Track[]>([]);
   const advancingRef = useRef(false);
   const advanceTokenRef = useRef(0);
+  const startTrackTokenRef = useRef(0);
   const consecutiveErrorsRef = useRef(0);
   const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchQueryRef = useRef("");
@@ -1048,9 +1049,11 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     standby
       .play()
       .then(() => {
-        standby.pause();
         standbyUnlockedRef.current = true;
         standbyUnlockingRef.current = false;
+        // Never touch standby if the user already switched active playback onto this slot.
+        if (activeSlotRef.current === standbySlot) return;
+        standby.pause();
         standby.muted = storeRef.current.muted;
         standby.volume = storeRef.current.muted ? 0 : storeRef.current.volume;
         standby.removeAttribute("src");
@@ -1158,6 +1161,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     ) => {
       const pool = audioPoolRef.current;
       if (!track || !pool) return;
+      const playToken = ++startTrackTokenRef.current;
       if (!fromRecommendation) {
         advanceTokenRef.current += 1;
         advancingRef.current = false;
@@ -1166,6 +1170,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
 
       const cleanTrack = { ...track, thumbnail: upgradeThumbnail(track.thumbnail) };
       currentRef.current = cleanTrack;
+      upcomingTrackRef.current = null;
       setCurrent(cleanTrack);
       setAudioQuality(null);
       setLoadingTrack(true);
@@ -1205,12 +1210,31 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       activeSlotRef.current = nextSlot;
       audioRef.current = audio;
 
+      const releasePrevSlot = () => {
+        if (nextSlot !== prevSlot && prevAudio.getAttribute("src")) {
+          prevAudio.pause();
+          prevAudio.removeAttribute("src");
+          prevAudio.load();
+          if (slotBlobUrlsRef.current[prevSlot]) {
+            URL.revokeObjectURL(slotBlobUrlsRef.current[prevSlot]!);
+            slotBlobUrlsRef.current[prevSlot] = null;
+          }
+        }
+      };
+
+      // Stop the outgoing song immediately so the previous track never keeps playing while the next track buffers.
+      releasePrevSlot();
+      if (nextSlot === prevSlot && audio.getAttribute("src") && !audio.paused) {
+        audio.pause();
+      }
+
       if (isPreStaged && staged) {
         stagedTrackRef.current = null;
         if (slotBlobUrlsRef.current[nextSlot]) {
           URL.revokeObjectURL(slotBlobUrlsRef.current[nextSlot]!);
         }
         slotBlobUrlsRef.current[nextSlot] = staged.blobUrl;
+        if (audio.currentTime > 0 && initPos <= 0) audio.currentTime = 0;
       } else {
         if (prefetchStateRef.current) {
           prefetchStateRef.current.abort.abort();
@@ -1268,18 +1292,6 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      const releasePrevSlot = () => {
-        if (nextSlot !== prevSlot && prevAudio.getAttribute("src")) {
-          prevAudio.pause();
-          prevAudio.removeAttribute("src");
-          prevAudio.load();
-          if (slotBlobUrlsRef.current[prevSlot]) {
-            URL.revokeObjectURL(slotBlobUrlsRef.current[prevSlot]!);
-            slotBlobUrlsRef.current[prevSlot] = null;
-          }
-        }
-      };
-
       const stageNextForTrack = () => {
         const activeList = activeListRef.current;
         if (activeList && !storeRef.current.shuffle && activeList.index + 1 < activeList.tracks.length) {
@@ -1302,7 +1314,6 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         if (jamCuePaused) {
           endTransitionBridge();
           pauseAudioKeepalive();
-          releasePrevSlot();
           j.applyingRemote = true;
           audio.pause();
           setTimeout(() => {
@@ -1313,6 +1324,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           startAudioKeepalive();
           if (nextSlot === 0) unlockStandbyOnce();
           await audio.play();
+          if (startTrackTokenRef.current !== playToken || currentRef.current?.id !== cleanTrack.id) return;
           void api<{ quality?: AudioQualityInfo | null }>(`/api/track?id=${encodeURIComponent(cleanTrack.id)}`)
             .then((meta) => {
               if (currentRef.current?.id === cleanTrack.id && meta?.quality) {
@@ -1322,7 +1334,6 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
             .catch(() => {
               /* non-blocking quality lookup */
             });
-          releasePrevSlot();
           stageNextForTrack();
           consecutiveErrorsRef.current = 0;
           taste.record("play", cleanTrack);
@@ -1334,10 +1345,10 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           }
         }
       } catch (err: any) {
+        if (startTrackTokenRef.current !== playToken || currentRef.current?.id !== cleanTrack.id) return;
         if (err && err.name === "NotAllowedError" && j.active) {
           endTransitionBridge();
           pauseAudioKeepalive();
-          releasePrevSlot();
           j.needsGesture = true;
           syncJamSnapshot();
           toast("Tap “Tap to sync audio” to listen with the Jam", "ok");
@@ -1346,12 +1357,12 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           for (const waitMs of [400, 1200]) {
             try {
               await new Promise((r) => setTimeout(r, waitMs));
-              if (currentRef.current?.id !== cleanTrack.id) break;
+              if (startTrackTokenRef.current !== playToken || currentRef.current?.id !== cleanTrack.id) break;
               if (audio.error) {
                 audio.src = `/api/stream?id=${encodeURIComponent(cleanTrack.id)}`;
               }
               await audio.play();
-              releasePrevSlot();
+              if (startTrackTokenRef.current !== playToken || currentRef.current?.id !== cleanTrack.id) break;
               stageNextForTrack();
               consecutiveErrorsRef.current = 0;
               playedAfterRetry = true;
@@ -1360,8 +1371,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
               /* retry backoff */
             }
           }
-          if (!playedAfterRetry && currentRef.current?.id === cleanTrack.id) {
-            releasePrevSlot();
+          if (!playedAfterRetry && startTrackTokenRef.current === playToken && currentRef.current?.id === cleanTrack.id) {
             endTransitionBridge();
             if (err.name !== "NotAllowedError" && consecutiveErrorsRef.current < 3) {
               consecutiveErrorsRef.current += 1;
@@ -1373,7 +1383,9 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           }
         }
       } finally {
-        j.switchingTrack = false;
+        if (startTrackTokenRef.current === playToken) {
+          j.switchingTrack = false;
+        }
       }
     },
     [
