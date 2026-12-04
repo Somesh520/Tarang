@@ -1278,11 +1278,15 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
 
       const stageNextForTrack = () => {
         const activeList = activeListRef.current;
-        if (activeList && activeList.tracks.length > 1) {
-          const upcoming = activeList.tracks[(activeList.index + 1) % activeList.tracks.length];
+        if (activeList && !storeRef.current.shuffle && activeList.index + 1 < activeList.tracks.length) {
+          const upcoming = activeList.tracks[activeList.index + 1];
           if (upcoming && upcoming.id !== cleanTrack.id) prewarmTrackOnServer(upcoming);
-        } else {
+        } else if (!activeList || activeList.tracks.length <= 1 || activeList.index + 1 >= activeList.tracks.length) {
           prepareNextRecommendation(cleanTrack);
+        } else if (storeRef.current.shuffle && activeList.tracks.length > 1) {
+          const candidates = activeList.tracks.filter((_, idx) => idx !== activeList.index);
+          const pick = candidates[Math.floor(Math.random() * candidates.length)];
+          if (pick) prewarmTrackOnServer(pick);
         }
       };
 
@@ -1396,9 +1400,16 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         let nextIndex = -1;
         if (storeRef.current.shuffle) {
           if (list.length > 1) {
-            do {
-              nextIndex = Math.floor(Math.random() * list.length);
-            } while (nextIndex === activeList.index);
+            const stagedIdx = upcomingTrackRef.current
+              ? list.findIndex((t, idx) => idx !== activeList.index && t.id === upcomingTrackRef.current?.id)
+              : -1;
+            if (stagedIdx >= 0) {
+              nextIndex = stagedIdx;
+            } else {
+              do {
+                nextIndex = Math.floor(Math.random() * list.length);
+              } while (nextIndex === activeList.index);
+            }
           } else {
             nextIndex = 0;
           }
@@ -1410,11 +1421,10 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           activeList.index = nextIndex;
           await startTrack(list[nextIndex]);
           return;
-        } else if (nextIndex >= list.length && auto) {
-          activeList.index = 0;
-          await startTrack(list[0]);
-          return;
         }
+        // Queue finished: switch cleanly into dynamic recommendations instead of looping back to track 0
+        activeListRef.current = null;
+        queueRef.current = [];
       }
 
       advancingRef.current = true;
@@ -1478,7 +1488,13 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     (list: Track[], index: number, listKey: string | null = null) => {
       if (!list || !list.length) return;
       const i = Math.max(0, Math.min(index, list.length - 1));
-      activeListRef.current = { key: listKey, tracks: [...list], index: i };
+      if (listKey === "results") {
+        // Playing from Search seeds endless dynamic recommendations instead of stepping/looping through duplicate search results
+        activeListRef.current = null;
+        queueRef.current = [];
+      } else {
+        activeListRef.current = { key: listKey, tracks: [...list], index: i };
+      }
       void startTrack(list[i]);
     },
     [startTrack],
