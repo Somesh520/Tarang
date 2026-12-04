@@ -13,6 +13,14 @@ import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { countryChartTracks, countryDisplayName, normalizeCountry, relatedTracks, searchTracks, shelvesForCountry, type Track } from "./youtube.ts";
 import {
+  isSaavnTrackId,
+  resolveSaavnToYoutubeId,
+  saavnRelated,
+  saavnSearch,
+  saavnSongDetails,
+  saavnTracksForShelf,
+} from "./saavn.ts";
+import {
   cachedMeta,
   isTrackCached,
   rememberMeta,
@@ -53,7 +61,9 @@ function schedulePrewarm(trackIds: string[]): void {
     try {
       for (let i = 0; i < targets.length; i += 1) {
         if (i > 0) await new Promise((r) => setTimeout(r, PREWARM_GAP_MS));
-        const ok = await prewarmTrackHead(targets[i], "hifi").catch(() => false);
+        const audioId = await resolveAudioId(targets[i]).catch(() => null);
+        if (!audioId) continue;
+        const ok = await prewarmTrackHead(audioId, "hifi").catch(() => false);
         if (!ok) break;
       }
     } finally {
@@ -210,6 +220,18 @@ async function fileResponse(path: string, cacheSeconds = 0): Promise<Response> {
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 const PRESENCE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+function isValidTrackId(id: string): boolean {
+  return VIDEO_ID.test(id) || isSaavnTrackId(id);
+}
+
+async function resolveAudioId(id: string): Promise<string> {
+  if (isSaavnTrackId(id)) {
+    return resolveSaavnToYoutubeId(id, cachedMeta(id));
+  }
+  if (VIDEO_ID.test(id)) return id;
+  throw new ResolveError("BAD_ID", "Invalid track id.");
+}
+
 function activeVisitorCount(now = Date.now()): number {
   for (const [id, lastSeen] of presenceClients) {
     if (now - lastSeen > PRESENCE_TTL_MS) presenceClients.delete(id);
@@ -289,8 +311,18 @@ export async function handleRequest(req: Request): Promise<Response> {
                 if (shelf.key === "trending" && country !== "IN") {
                   tracks = await countryChartTracks(country, 14);
                 }
-                if (!tracks.length) {
-                  tracks = await searchTracks(shelf.query, 14, country);
+                if (!tracks.length && country === "IN") {
+                  tracks = await saavnTracksForShelf(shelf.key, shelf.query, 14).catch(() => []);
+                }
+                if (tracks.length < 5) {
+                  const ytTracks = await searchTracks(shelf.query, 14, country).catch(() => []);
+                  if (ytTracks.length) {
+                    const seen = new Set(tracks.map((t) => t.id));
+                    tracks = [...tracks, ...ytTracks.filter((t) => !seen.has(t.id))].slice(0, 14);
+                  }
+                }
+                if (!tracks.length && country !== "IN") {
+                  tracks = await saavnSearch(shelf.query, 14).catch(() => []);
                 }
                 tracks.forEach((track) => rememberMeta(track));
                 return { ...shelf, tracks };
@@ -324,10 +356,33 @@ export async function handleRequest(req: Request): Promise<Response> {
       const limited = checkRateLimit("related", clientIp(req), 35, 60_000);
       if (limited) return limited;
       const id = url.searchParams.get("id") || "";
-      if (!VIDEO_ID.test(id)) return fail("BAD_ID", "Invalid track id.");
+      if (!isValidTrackId(id)) return fail("BAD_ID", "Invalid track id.");
       const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 20, 1), 30);
-      const seed = cachedMeta(id);
-      const tracks = await relatedTracks(id, limit, seed ? `${seed.title} ${seed.artist}` : undefined);
+      let seed = cachedMeta(id) ?? null;
+      if (!seed && isSaavnTrackId(id)) {
+        seed = (await saavnSongDetails(id).catch(() => null))?.track ?? null;
+        if (seed) rememberMeta(seed);
+      }
+
+      let tracks: Track[] = [];
+      if (isSaavnTrackId(id)) {
+        tracks = await saavnRelated(id, limit).catch(() => []);
+        if (tracks.length < 6) {
+          const ytId = await resolveAudioId(id).catch(() => null);
+          if (ytId) {
+            const ytRel = await relatedTracks(ytId, limit, seed ? `${seed.title} ${seed.artist}` : undefined).catch(() => []);
+            const seen = new Set(tracks.map((t) => t.id));
+            tracks = [...tracks, ...ytRel.filter((t) => !seen.has(t.id))].slice(0, limit);
+          }
+        }
+      } else {
+        tracks = await relatedTracks(id, limit, seed ? `${seed.title} ${seed.artist}` : undefined).catch(() => []);
+        if (tracks.length < 6 && seed?.title) {
+          const svFallback = await saavnSearch(`${seed.title} ${seed.artist || ""}`.trim(), limit).catch(() => []);
+          const seen = new Set(tracks.map((t) => t.id));
+          tracks = [...tracks, ...svFallback.filter((t) => !seen.has(t.id))].slice(0, limit);
+        }
+      }
       tracks.forEach((track) => rememberMeta(track));
       return json({ id, count: tracks.length, tracks });
     }
@@ -338,25 +393,41 @@ export async function handleRequest(req: Request): Promise<Response> {
       const q = (url.searchParams.get("q") || "").trim();
       if (q.length < 2) return fail("BAD_QUERY", "Search needs at least 2 characters.");
       const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 24, 1), 40);
-      const tracks = await searchTracks(q, limit, detectCountry(req, url));
+      const country = detectCountry(req, url);
+
+      let tracks = await saavnSearch(q, limit).catch(() => []);
+      if (tracks.length < Math.min(8, limit)) {
+        const ytTracks = await searchTracks(q, limit, country).catch(() => []);
+        if (ytTracks.length) {
+          const seen = new Set(tracks.map((t) => t.id));
+          tracks = [...tracks, ...ytTracks.filter((t) => !seen.has(t.id))].slice(0, limit);
+        }
+      }
       tracks.forEach((track) => rememberMeta(track));
       return json({ query: q, count: tracks.length, tracks });
     }
 
     if (path === "/api/track") {
       const id = url.searchParams.get("id") || "";
-      if (!VIDEO_ID.test(id)) return fail("BAD_ID", "Invalid track id.");
+      if (!isValidTrackId(id)) return fail("BAD_ID", "Invalid track id.");
       const quality = parseQuality(url.searchParams.get("quality"));
-      if (!isTrackCached(id, quality)) {
+
+      let known = cachedMeta(id) ?? null;
+      if (!known && isSaavnTrackId(id)) {
+        known = (await saavnSongDetails(id).catch(() => null))?.track ?? null;
+        if (known) rememberMeta(known);
+      }
+
+      const audioId = await resolveAudioId(id);
+      if (!isTrackCached(audioId, quality)) {
         const limited = checkResolveRateLimit(clientIp(req), id);
         if (limited) return limited;
       }
 
-      const known = cachedMeta(id);
       if (known) {
         // Resolve in parallel with the player starting; cached URLs return instantly.
-        const resolved = await resolve(id, quality).catch(() => null);
-        if (resolved) void prewarmTrackHead(id, quality);
+        const resolved = await resolve(audioId, quality).catch(() => null);
+        if (resolved) void prewarmTrackHead(audioId, quality);
         return json({
           track: known,
           cached: true,
@@ -371,10 +442,10 @@ export async function handleRequest(req: Request): Promise<Response> {
         });
       }
 
-      const resolved = await resolve(id, quality);
-      void prewarmTrackHead(id, quality);
+      const resolved = await resolve(audioId, quality);
+      void prewarmTrackHead(audioId, quality);
       return json({
-        track: resolved.track,
+        track: known ?? resolved.track,
         quality: {
           itag: resolved.itag,
           bitrateKbps: resolved.bitrateKbps,
@@ -388,7 +459,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       const limited = checkRateLimit("lyrics", clientIp(req), 45, 60_000);
       if (limited) return limited;
       const id = url.searchParams.get("id") || "";
-      if (!VIDEO_ID.test(id)) return fail("BAD_ID", "Invalid track id.");
+      if (!isValidTrackId(id)) return fail("BAD_ID", "Invalid track id.");
 
       const title = url.searchParams.get("title")?.trim() || "";
       const artist = url.searchParams.get("artist")?.trim() || "";
@@ -403,11 +474,16 @@ export async function handleRequest(req: Request): Promise<Response> {
                 Number.isFinite(requestedDuration) && requestedDuration > 0
                   ? requestedDuration
                   : 0,
-              thumbnail: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+              thumbnail: isSaavnTrackId(id) ? "" : `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
             }
           : cachedMeta(id) ?? null;
+      if (!track && isSaavnTrackId(id)) {
+        track = (await saavnSongDetails(id).catch(() => null))?.track ?? null;
+        if (track) rememberMeta(track);
+      }
       if (!track) {
-        const resolved = await resolve(id, "data").catch(() => null);
+        const audioId = await resolveAudioId(id).catch(() => null);
+        const resolved = audioId ? await resolve(audioId, "data").catch(() => null) : null;
         track = resolved?.track ?? null;
       }
       if (!track) return json({ found: false, synced: false, lines: [], plain: "", source: "LRCLIB" });
@@ -416,9 +492,17 @@ export async function handleRequest(req: Request): Promise<Response> {
 
     if (path === "/api/stream") {
       const id = url.searchParams.get("id") || "";
-      if (!VIDEO_ID.test(id)) return fail("BAD_ID", "Invalid track id.");
+      if (!isValidTrackId(id)) return fail("BAD_ID", "Invalid track id.");
       const quality = parseQuality(url.searchParams.get("quality"));
-      if (req.method === "HEAD") return headAudio(id, quality);
+
+      let meta = cachedMeta(id) ?? null;
+      if (!meta && isSaavnTrackId(id)) {
+        meta = (await saavnSongDetails(id).catch(() => null))?.track ?? null;
+        if (meta) rememberMeta(meta);
+      }
+
+      const audioId = await resolveAudioId(id);
+      if (req.method === "HEAD") return headAudio(audioId, quality);
 
       const ip = clientIp(req);
       const chunkLimited = checkRateLimit("chunks", ip, 300, 60_000);
@@ -426,12 +510,12 @@ export async function handleRequest(req: Request): Promise<Response> {
 
       const range = (req.headers.get("range") || "").trim();
       const isInitial = !range || /^bytes=0-/i.test(range);
-      if (isInitial && !isTrackCached(id, quality)) {
+      if (isInitial && !isTrackCached(audioId, quality)) {
         const limited = checkResolveRateLimit(ip, id);
         if (limited) return limited;
       }
 
-      const res = await streamAudio(req, id, quality);
+      const res = await streamAudio(req, audioId, quality);
       if (url.searchParams.get("prefetch") !== "1") logSongPlay(req, id);
       return res;
     }
