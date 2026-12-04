@@ -257,14 +257,16 @@ export function ModalsAndOverlays() {
                 )}
               </div>
               <div className="modal-actions" style={{ marginTop: 16 }}>
-                <button className="btn" onClick={closeModal}>
+                <button className="btn" type="button" onClick={closeModal}>
                   Cancel
                 </button>
                 <button
                   className="btn primary"
+                  type="button"
                   onClick={() => openNewPlaylistModal(modal.track)}
                 >
-                  <PlaylistAddIcon /> Create new playlist
+                  <PlaylistAddIcon />
+                  <span>Create new playlist</span>
                 </button>
               </div>
             </>

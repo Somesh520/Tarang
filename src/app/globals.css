@@ -494,11 +494,17 @@ img{display:block;max-width:100%}
   font-size:12px;border:1px solid var(--line-2);background:rgba(255,255,255,.04);color:#e6e8ea;
 }
 .jam-member-chip.host{border-color:rgba(217,255,75,.35);color:var(--accent)}
-.modal-actions{display:flex;justify-content:flex-end;gap:8px}
-.btn{ padding:9px 16px;border-radius:9px;font-size:13px;font-weight:550;border:1px solid var(--line-2);transition:.18s}
-.btn:hover{background:rgba(255,255,255,.05)}
+.modal-actions{display:flex;align-items:center;justify-content:flex-end;gap:10px;flex-wrap:wrap}
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  padding:9px 16px;border-radius:10px;font-size:13px;font-weight:550;line-height:1.2;white-space:nowrap;
+  background:rgba(255,255,255,.04);color:#cfd3d8;border:1px solid var(--line);
+  transition:background .18s,border-color .18s,color .18s;
+}
+.btn svg{width:15px;height:15px;flex:none}
+.btn:hover{background:rgba(255,255,255,.09);border-color:var(--line-2);color:var(--text)}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#0a0b06;font-weight:650}
-.btn.primary:hover{background:#e6ff74}
+.btn.primary:hover{background:#e6ff74;border-color:#e6ff74;color:#0a0b06}
 
 .popover{
   position:fixed;z-index:70;min-width:210px;max-width:270px;
