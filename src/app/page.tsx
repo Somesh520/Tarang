@@ -7,6 +7,7 @@ import { Topbar } from "@/components/Topbar";
 import { JamBanner } from "@/components/JamBanner";
 import { ActiveView } from "@/components/Views";
 import { PlayerBar } from "@/components/PlayerBar";
+import { MobileTabBar } from "@/components/MobileTabBar";
 import { LyricsStage } from "@/components/LyricsStage";
 import { ModalsAndOverlays } from "@/components/ModalsAndOverlays";
 
@@ -42,6 +43,7 @@ function TarangShell() {
           </div>
         </main>
         <PlayerBar />
+        <MobileTabBar />
       </div>
 
       <LyricsStage />
