@@ -279,6 +279,30 @@ type SponsorEntry = {
   createdAt?: string;
 };
 
+const SPONSOR_TONES = [
+  "linear-gradient(135deg,#6366f1,#4338ca)",
+  "linear-gradient(135deg,#ec4899,#be185d)",
+  "linear-gradient(135deg,#10b981,#047857)",
+  "linear-gradient(135deg,#f59e0b,#b45309)",
+  "linear-gradient(135deg,#06b6d4,#0e7490)",
+  "linear-gradient(135deg,#8b5cf6,#6d28d9)",
+];
+
+function sponsorInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return "S";
+  if (parts.length === 1) return parts[0].charAt(0).toUpperCase();
+  return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
+}
+
+function sponsorTone(name: string): string {
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) {
+    hash = (hash * 31 + name.charCodeAt(i)) | 0;
+  }
+  return SPONSOR_TONES[Math.abs(hash) % SPONSOR_TONES.length];
+}
+
 function HomeView() {
   const { runSearch, registerList, setView } = useTarang();
   const [shelves, setShelves] = useState<ShelfData[]>([]);
@@ -286,6 +310,7 @@ function HomeView() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [sponsors, setSponsors] = useState<SponsorEntry[]>([]);
   const [sponsorCount, setSponsorCount] = useState(0);
+  const [sponsorsExpanded, setSponsorsExpanded] = useState(false);
   const [isWarm, setIsWarm] = useState(false);
 
   useEffect(() => {
@@ -469,38 +494,90 @@ function HomeView() {
     };
   }, [registerList]);
 
+  const visibleSponsors = sponsors.slice(0, 5);
+  const extraSponsorCount = Math.max(0, sponsorCount - visibleSponsors.length);
+  const sponsorsSummary = sponsors
+    .slice(0, 4)
+    .map((sp) => sp.name.trim())
+    .filter(Boolean)
+    .join(", ");
+
   const sponsorsBlock = (
     <section className="section sponsors-section" aria-label="Tarang Sponsors">
       <div className="sponsors-wall">
-        <div className="sponsors-inline">
-          <span className="sponsors-eyebrow">
-            {sponsors.length > 0 ? `★ Sponsors (${sponsorCount})` : "★ Sponsors"}
-          </span>
-          {sponsors.length > 0 ? (
-            <div className="sponsors-pills">
-              {sponsors.map((sp) => (
-                <span
-                  key={sp.id}
-                  className="sponsor-chip"
-                  title={sp.note ? `${sp.name}: "${sp.note}"` : sp.name}
-                >
-                  <span className="sponsor-avatar" aria-hidden="true">
-                    {sp.name.trim().charAt(0).toUpperCase() || "S"}
-                  </span>
-                  <strong>{sp.name}</strong>
-                </span>
-              ))}
-            </div>
-          ) : (
-            <span className="sponsors-empty-copy">
-              Support hosting to keep Tarang ad-free &amp; feature your name here.
+        <div className="sponsors-top-row">
+          <div className="sponsors-inline">
+            <span className="sponsors-eyebrow">
+              {sponsors.length > 0 ? `★ Sponsors (${sponsorCount})` : "★ Sponsors"}
             </span>
-          )}
+            {sponsors.length > 0 ? (
+              <button
+                type="button"
+                className="sponsor-stack-trigger"
+                onClick={() => setSponsorsExpanded((prev) => !prev)}
+                aria-expanded={sponsorsExpanded}
+                title="View all sponsors"
+              >
+                <span className="sponsor-stack" aria-label="Supporters">
+                  {visibleSponsors.map((sp, i) => (
+                    <span
+                      key={sp.id}
+                      className="sponsor-stack-circle"
+                      data-name={sp.note ? `${sp.name} — ${sp.note}` : sp.name}
+                      style={{ background: sponsorTone(sp.name), zIndex: visibleSponsors.length - i + 1 }}
+                    >
+                      {sponsorInitials(sp.name)}
+                    </span>
+                  ))}
+                  {extraSponsorCount > 0 && (
+                    <span
+                      className="sponsor-stack-circle sponsor-stack-more"
+                      data-name={`+${extraSponsorCount} more supporters`}
+                      style={{ zIndex: 1 }}
+                    >
+                      +{extraSponsorCount}
+                    </span>
+                  )}
+                </span>
+                {sponsorsSummary && (
+                  <span className="sponsors-names-preview">
+                    {sponsorsSummary}
+                    {sponsorCount > 4 ? ` +${sponsorCount - 4}` : ""}
+                  </span>
+                )}
+              </button>
+            ) : (
+              <span className="sponsors-empty-copy">
+                Support hosting to keep Tarang ad-free &amp; feature your name here.
+              </span>
+            )}
+          </div>
+          <button className="sponsor-cta-btn" type="button" onClick={() => setView("support")}>
+            <HeartIcon filled />
+            <span>Support Server</span>
+          </button>
         </div>
-        <button className="sponsor-cta-btn" type="button" onClick={() => setView("support")}>
-          <HeartIcon filled />
-          <span>Support Server</span>
-        </button>
+
+        {sponsorsExpanded && sponsors.length > 0 && (
+          <div className="sponsors-pills sponsors-expanded-list">
+            {sponsors.map((sp) => (
+              <span
+                key={sp.id}
+                className="sponsor-chip"
+                title={sp.note ? `${sp.name}: "${sp.note}"` : sp.name}
+              >
+                <span
+                  className="sponsor-avatar"
+                  aria-hidden="true"
+                  style={{ background: sponsorTone(sp.name), borderColor: "transparent", color: "#fff" }}
+                >
+                  {sponsorInitials(sp.name)}
+                </span>
+                <strong>{sp.name}</strong>
+              </span>
+            ))}
+          </div>
+        )}
       </div>
     </section>
   );
