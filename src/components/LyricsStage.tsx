@@ -7,6 +7,8 @@ import {
   CheckIcon,
   CloseIcon,
   DownloadIcon,
+  HeartIcon,
+  MicIcon,
   MissingLyricsCat,
   NextIcon,
   PauseIcon,
@@ -27,7 +29,9 @@ export function LyricsStage() {
     duration,
     activeDownloads,
     lyricsOpen,
+    stageLyricsVisible,
     openLyrics,
+    toggleStageLyrics,
     lyricsMeta,
     lyricsData,
     lyricsLines,
@@ -41,6 +45,7 @@ export function LyricsStage() {
     togglePlay,
     nextTrack,
     toggleRepeat,
+    toggleLike,
     openAddToPlaylistModal,
     downloadTrack,
     removeDownload,
@@ -53,7 +58,7 @@ export function LyricsStage() {
   const pauseScrollUntilRef = useRef(0);
 
   useEffect(() => {
-    if (!lyricsOpen || activeLyricIndex < 0) return;
+    if (!lyricsOpen || !stageLyricsVisible || activeLyricIndex < 0) return;
     if (Date.now() < pauseScrollUntilRef.current) return;
     const container = lyricsBodyRef.current;
     if (!container) return;
@@ -61,9 +66,10 @@ export function LyricsStage() {
     if (!node) return;
     const target = node.offsetTop - container.clientHeight * 0.42 + node.offsetHeight / 2;
     container.scrollTo({ top: Math.max(0, target), behavior: "smooth" });
-  }, [activeLyricIndex, lyricsOpen]);
+  }, [activeLyricIndex, lyricsOpen, stageLyricsVisible]);
 
   const pct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const liked = current ? Boolean(store.liked[current.id]) : false;
   const isDl = current ? Boolean(store.downloads[current.id]) : false;
   const isBusy = current ? activeDownloads.has(current.id) : false;
   const isEmptyLyrics = Boolean(lyricsData && !lyricsData.found);
@@ -79,7 +85,7 @@ export function LyricsStage() {
 
   return (
     <section
-      className={`stage${lyricsOpen ? " open" : ""}${isPlaying ? " is-playing" : ""}`}
+      className={`stage${lyricsOpen ? " open" : ""}${stageLyricsVisible ? " with-lyrics" : ""}${isPlaying ? " is-playing" : ""}`}
       id="lyricsPanel"
       aria-hidden={!lyricsOpen}
       style={current?.thumbnail ? ({ "--art": `url("${current.thumbnail}")` } as React.CSSProperties) : undefined}
@@ -87,9 +93,22 @@ export function LyricsStage() {
       <div className="stage-bg" id="lyArt" />
       <div className="stage-tint" />
 
-      <button className="stage-close" id="closeLyrics" aria-label="Close lyrics view" onClick={() => openLyrics(false)}>
-        <CloseIcon />
-      </button>
+      <div className="stage-top-actions">
+        <button
+          type="button"
+          className={`stage-lyrics-btn${stageLyricsVisible ? " active" : ""}`}
+          id="stageLyricsToggle"
+          aria-pressed={stageLyricsVisible}
+          aria-label={stageLyricsVisible ? "Hide lyrics" : "Show lyrics"}
+          onClick={toggleStageLyrics}
+        >
+          <MicIcon />
+          <span>{stageLyricsVisible ? "Hide Lyrics" : "Lyrics"}</span>
+        </button>
+        <button className="stage-close" id="closeLyrics" aria-label="Close now playing view" onClick={() => openLyrics(false)}>
+          <CloseIcon />
+        </button>
+      </div>
 
       <div className="stage-inner">
         <div className="stage-left">
@@ -98,10 +117,10 @@ export function LyricsStage() {
           </div>
           <div className="stage-meta">
             <h3 id="lyTitle">{current?.title || "Lyrics"}</h3>
-            <p id="lyricsMeta">{lyricsMeta}</p>
+            <p id="lyricsMeta">{stageLyricsVisible ? lyricsMeta : current?.artist || "Nothing playing"}</p>
             {qualityBadge && (
               <span className={`quality-pill stage-quality${qualityBadge.hifi ? " hifi" : ""}`} title={qualityBadge.title}>
-                {qualityBadge.title}
+                {qualityBadge.fullLabel}
               </span>
             )}
           </div>
@@ -155,6 +174,18 @@ export function LyricsStage() {
             >
               <RepeatIcon />
             </button>
+          </div>
+
+          <div className="stage-sub-actions">
+            <button
+              className={`icon-btn heart${liked ? " liked" : ""}`}
+              id="stageLike"
+              title={liked ? "Remove from liked" : "Like"}
+              aria-label="Like"
+              onClick={() => toggleLike()}
+            >
+              <HeartIcon filled={liked} />
+            </button>
             <button
               className="icon-btn"
               id="stagePlaylist"
@@ -181,23 +212,25 @@ export function LyricsStage() {
             </button>
           </div>
 
-          <div className="ly-sync" role="group" aria-label="Lyric sync offset">
-            <button className="ly-nudge" id="lyMinus" title="Lyrics earlier" onClick={() => shiftLyricOffset(-0.5)}>
-              −
-            </button>
-            <button
-              className={`ly-offset${Math.abs(lyricOffset) > 0.01 ? " on" : ""}`}
-              id="lyOffset"
-              title={Math.abs(lyricOffset) > 0.01 ? "Tap to reset sync" : "Shift lyrics in time"}
-              onClick={() => shiftLyricOffset(0, true)}
-            >
-              {lyricOffset > 0 ? "+" : ""}
-              {lyricOffset.toFixed(1)}s
-            </button>
-            <button className="ly-nudge" id="lyPlus" title="Lyrics later" onClick={() => shiftLyricOffset(0.5)}>
-              +
-            </button>
-          </div>
+          {stageLyricsVisible && lyricsData?.synced && lyricsLines.length > 0 && (
+            <div className="ly-sync" role="group" aria-label="Lyric sync offset">
+              <button className="ly-nudge" id="lyMinus" title="Lyrics earlier" onClick={() => shiftLyricOffset(-0.5)}>
+                −
+              </button>
+              <button
+                className={`ly-offset${Math.abs(lyricOffset) > 0.01 ? " on" : ""}`}
+                id="lyOffset"
+                title={Math.abs(lyricOffset) > 0.01 ? "Tap to reset sync" : "Shift lyrics in time"}
+                onClick={() => shiftLyricOffset(0, true)}
+              >
+                {lyricOffset > 0 ? "+" : ""}
+                {lyricOffset.toFixed(1)}s
+              </button>
+              <button className="ly-nudge" id="lyPlus" title="Lyrics later" onClick={() => shiftLyricOffset(0.5)}>
+                +
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="stage-right">

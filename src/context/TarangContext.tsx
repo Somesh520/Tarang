@@ -198,7 +198,9 @@ interface TarangContextValue {
 
   // Lyrics
   lyricsOpen: boolean;
-  openLyrics: (show: boolean) => void;
+  stageLyricsVisible: boolean;
+  openLyrics: (show: boolean, withLyrics?: boolean) => void;
+  toggleStageLyrics: () => void;
   lyricsMeta: string;
   lyricsData: LyricsResponse | null;
   lyricsLines: LyricLine[];
@@ -281,6 +283,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const [activeDownloads, setActiveDownloads] = useState<Set<string>>(() => new Set());
 
   const [lyricsOpen, setLyricsOpen] = useState(false);
+  const [stageLyricsVisible, setStageLyricsVisible] = useState(false);
   const [lyricsMeta, setLyricsMeta] = useState("Nothing playing");
   const [lyricsData, setLyricsData] = useState<LyricsResponse | null>(null);
   const [lyricsLines, setLyricsLines] = useState<LyricLine[]>([]);
@@ -2139,9 +2142,14 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   }, [lyricsOpen]);
 
   const openLyrics = useCallback(
-    (show: boolean) => {
+    (show: boolean, withLyrics = false) => {
       if (show && !currentRef.current) return;
       setLyricsOpen(show);
+      if (show) {
+        setStageLyricsVisible(withLyrics);
+      } else {
+        setStageLyricsVisible(false);
+      }
       document.body.classList.toggle("stage-open", show);
       if (show && currentRef.current) {
         void loadLyricsForTrack(currentRef.current);
@@ -2149,6 +2157,16 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     },
     [loadLyricsForTrack],
   );
+
+  const toggleStageLyrics = useCallback(() => {
+    setStageLyricsVisible((prev) => {
+      const next = !prev;
+      if (next && currentRef.current) {
+        void loadLyricsForTrack(currentRef.current);
+      }
+      return next;
+    });
+  }, [loadLyricsForTrack]);
 
   const shiftLyricOffset = useCallback(
     (delta: number, reset = false) => {
@@ -2571,7 +2589,9 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       deletePlaylist,
       resetTaste,
       lyricsOpen,
+      stageLyricsVisible,
       openLyrics,
+      toggleStageLyrics,
       lyricsMeta,
       lyricsData,
       lyricsLines,
@@ -2650,7 +2670,9 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       deletePlaylist,
       resetTaste,
       lyricsOpen,
+      stageLyricsVisible,
       openLyrics,
+      toggleStageLyrics,
       lyricsMeta,
       lyricsData,
       lyricsLines,

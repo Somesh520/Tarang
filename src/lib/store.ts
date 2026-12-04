@@ -18,15 +18,15 @@ export const defaultStore = (): StoreState => ({
 
 export function formatAudioQuality(
   quality: AudioQualityInfo | null | undefined,
-): { label: string; title: string; hifi: boolean } | null {
+): { label: string; fullLabel: string; title: string; hifi: boolean } | null {
   if (!quality || !quality.bitrateKbps || quality.bitrateKbps <= 0) return null;
   const ext = String(quality.ext || "").toLowerCase();
   const codec = ext === "webm" ? "OPUS" : ext === "m4a" ? "AAC" : ext.toUpperCase() || "AUDIO";
-  const srcLabel = quality.source === "jiosaavn" ? "JioSaavn" : "YouTube";
   const hifi = quality.bitrateKbps >= 256;
   return {
     label: `${quality.bitrateKbps}k ${codec}`,
-    title: `${quality.bitrateKbps} kbps ${codec} · ${srcLabel}`,
+    fullLabel: `${quality.bitrateKbps} kbps ${codec}`,
+    title: `Streaming ${quality.bitrateKbps} kbps ${codec}`,
     hifi,
   };
 }

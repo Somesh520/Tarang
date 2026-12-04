@@ -64,7 +64,7 @@ export function PlayerBar() {
         id="nowBlock"
         onClick={(e) => {
           if ((e.target as HTMLElement).closest("button")) return;
-          if (current) openLyrics(true);
+          if (current) openLyrics(true, false);
         }}
       >
         <div className="cover" id="pCover">
@@ -212,7 +212,13 @@ export function PlayerBar() {
           style={{ "--pct": `${volPct}%` } as React.CSSProperties}
           onChange={(e) => setVolume(Number(e.target.value) / 100)}
         />
-        <button className="icon-btn" id="lyricsBtn" title="Lyrics" aria-label="Lyrics" onClick={() => openLyrics(true)}>
+        <button
+          className="icon-btn"
+          id="lyricsBtn"
+          title="Now playing"
+          aria-label="Lyrics"
+          onClick={() => openLyrics(true, false)}
+        >
           <MicIcon />
         </button>
         <button
