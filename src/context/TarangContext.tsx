@@ -12,7 +12,7 @@ import {
   saveStoreToLS,
   upgradeThumbnail,
 } from "@/lib/store";
-import { taste } from "@/lib/taste";
+import { buildJournalOnRepeat, buildJournalTopArtists, splitArtistNames, taste } from "@/lib/taste";
 import type {
   JamMemberInfo,
   JamRoom,
@@ -188,6 +188,7 @@ interface TarangContextValue {
 
   // Playlists
   createPlaylist: (name: string, initialTrack?: Track | null) => void;
+  savePlaylistFromTracks: (name: string, tracks: Track[]) => string | null;
   addTrackToPlaylist: (playlistId: string, track: Track) => void;
   removeTrackFromPlaylist: (playlistId: string, trackId: string) => void;
   deletePlaylist: (playlistId: string) => void;
@@ -812,7 +813,8 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const rankRecommendations = useCallback((candidates: Track[], seed: Track) => {
     const s = storeRef.current;
     const seen = new Set<string>();
-    const playedTracks = [seed, ...s.journal];
+    const recentJournal = s.journal.slice(0, 45);
+    const playedTracks = [seed, ...recentJournal];
     const unique = candidates.filter((track) => {
       if (
         !track?.id ||
@@ -827,34 +829,45 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       return true;
     });
     if (!unique.length) return [];
-    const playedIds = s.journal.map((e) => e.id);
-    return taste.rank(unique, { excludeIds: playedIds, seed, limit: 30 });
+    const playedIds = recentJournal.map((e) => e.id);
+    return taste.rank(unique, { excludeIds: playedIds, seed, limit: 35 });
   }, []);
 
   const fetchRecommendations = useCallback(
     async (seed: Track) => {
-      let candidates: Track[] = [];
-      try {
-        const data = await api<{ tracks?: Track[] }>(`/api/related?id=${encodeURIComponent(seed.id)}&limit=30`);
-        candidates = Array.isArray(data.tracks) ? data.tracks : [];
-      } catch {
-        /* ignore */
-      }
+      const s = storeRef.current;
+      const topJournal = buildJournalOnRepeat(s.journal, s.liked, 4);
+      const anchorFav = topJournal.find((t) => t.id !== seed.id) || null;
 
-      if (candidates.length < 15) {
+      const relCalls = [
+        api<{ tracks?: Track[] }>(`/api/related?id=${encodeURIComponent(seed.id)}&limit=30`).catch(() => ({ tracks: [] as Track[] })),
+        ...(anchorFav
+          ? [api<{ tracks?: Track[] }>(`/api/related?id=${encodeURIComponent(anchorFav.id)}&limit=18`).catch(() => ({ tracks: [] as Track[] }))]
+          : []),
+      ];
+
+      const relResults = await Promise.all(relCalls);
+      let candidates: Track[] = relResults.flatMap((r) => (Array.isArray(r.tracks) ? r.tracks : []));
+
+      if (candidates.length < 22) {
         const queries: string[] = [];
-        if (seed.artist && seed.artist !== "Unknown artist") {
-          queries.push(`${seed.artist} songs`, `${seed.artist} best`);
-        }
-        if (seed.title) queries.push(seed.title);
-        for (const q of queries) {
-          try {
-            const data = await api<{ tracks?: Track[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=20`);
-            if (Array.isArray(data.tracks)) candidates = [...candidates, ...data.tracks];
-          } catch {
-            /* ignore */
+        const primarySeedArtist = splitArtistNames(seed.artist)[0];
+        if (primarySeedArtist) queries.push(`${primarySeedArtist} songs`);
+        const topJournalArtists = buildJournalTopArtists(s.journal, s.liked, 2);
+        for (const a of topJournalArtists) {
+          if (a.name && a.name.toLowerCase() !== primarySeedArtist?.toLowerCase()) {
+            queries.push(`${a.name} songs`);
           }
-          if (candidates.length >= 25) break;
+        }
+        if (!queries.length && seed.title) queries.push(seed.title);
+
+        const searchResults = await Promise.all(
+          queries.slice(0, 3).map((q) =>
+            api<{ tracks?: Track[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=16`).catch(() => ({ tracks: [] as Track[] })),
+          ),
+        );
+        for (const res of searchResults) {
+          if (Array.isArray(res.tracks)) candidates = [...candidates, ...res.tracks];
         }
       }
 
@@ -2277,6 +2290,25 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     [toast, updateStore],
   );
 
+  const savePlaylistFromTracks = useCallback(
+    (name: string, tracks: Track[]) => {
+      const trimmed = name.trim();
+      if (!trimmed || !tracks.length) return null;
+      const seen = new Set<string>();
+      const cleanTracks = tracks.filter((t) => t?.id && !seen.has(t.id) && seen.add(t.id));
+      if (!cleanTracks.length) return null;
+      const playlist: Playlist = {
+        id: `pl_${Date.now().toString(36)}`,
+        name: trimmed,
+        tracks: cleanTracks,
+      };
+      updateStore((prev) => ({ ...prev, playlists: [...prev.playlists, playlist] }));
+      toast(`Saved “${playlist.name}” (${cleanTracks.length} songs)`, "ok");
+      return playlist.id;
+    },
+    [toast, updateStore],
+  );
+
   const addTrackToPlaylist = useCallback(
     (playlistId: string, track: Track) => {
       const target = storeRef.current.playlists.find((p) => p.id === playlistId);
@@ -2487,6 +2519,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       downloadTrack,
       removeDownload,
       createPlaylist,
+      savePlaylistFromTracks,
       addTrackToPlaylist,
       removeTrackFromPlaylist,
       deletePlaylist,
@@ -2564,6 +2597,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       downloadTrack,
       removeDownload,
       createPlaylist,
+      savePlaylistFromTracks,
       addTrackToPlaylist,
       removeTrackFromPlaylist,
       deletePlaylist,

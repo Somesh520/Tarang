@@ -1,11 +1,16 @@
 "use client";
 
-import React from "react";
+import React, { useMemo } from "react";
 import { useTarang } from "@/context/TarangContext";
+import { buildJournalOnRepeat } from "@/lib/taste";
 import { AuthorIcon, BrandIcon, DownloadIcon, FeedbackIcon, HeartIcon, HomeIcon, JamIcon, LibraryIcon, PlusIcon, SearchIcon } from "./Icons";
 
 export function Sidebar() {
   const { view, setView, store, sidebarOpen, setSidebarOpen, regionCode, regionName, openNewPlaylistModal, openJamModal } = useTarang();
+  const onRepeatCount = useMemo(
+    () => buildJournalOnRepeat(store.journal, store.liked, 25).length,
+    [store.journal, store.liked],
+  );
 
   return (
     <aside className={`sidebar${sidebarOpen ? " open" : ""}`} id="sidebar">
@@ -94,7 +99,20 @@ export function Sidebar() {
       </div>
 
       <div className="playlist-list" id="playlistList">
-        {!store.playlists.length ? (
+        {onRepeatCount > 0 && (
+          <button
+            className={`pl-item${view === "on-repeat" ? " active" : ""}`}
+            title="Auto playlist from your listening journal"
+            onClick={() => setView("on-repeat")}
+          >
+            <span className="art" style={{ background: "linear-gradient(145deg,#2b3516,#12151a)", display: "grid", placeItems: "center", color: "var(--accent)", fontSize: 10, fontWeight: 800 }}>
+              ★
+            </span>
+            <span>On Repeat</span>
+            <span className="pl-side-auto">AUTO</span>
+          </button>
+        )}
+        {!store.playlists.length && !onRepeatCount ? (
           <p className="pl-empty">
             No playlists yet.
             <br />

@@ -69,7 +69,8 @@ export function createUuid(): string {
   );
 }
 
-export const AVOIDED_RECOMMENDATION_VARIANTS = /\b(?:lo[\s-]*fi|low[\s-]*fi|remix(?:es|ed|ing)?|mash[\s-]*ups?)\b/i;
+export const AVOIDED_RECOMMENDATION_VARIANTS =
+  /\b(?:lo[\s-]*fi|low[\s-]*fi|remix(?:es|ed|ing)?|mash[\s-]*ups?|slowed(?:\s*\+\s*reverb)?|reverb|8d\s+audio|nightcore|karaoke|sped[\s-]*up|instrumental\s+version)\b/i;
 
 export function recommendationIdentity(track: Track | null | undefined) {
   const title = String(track?.title || "")

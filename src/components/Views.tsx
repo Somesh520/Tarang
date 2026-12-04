@@ -1,10 +1,10 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { HOME_QUICK, useTarang } from "@/context/TarangContext";
 import { api } from "@/lib/api";
-import { fmtTime, upgradeThumbnail } from "@/lib/store";
-import { taste } from "@/lib/taste";
+import { AVOIDED_RECOMMENDATION_VARIANTS, fmtTime, loadStore, sameRecommendedSong, upgradeThumbnail } from "@/lib/store";
+import { buildJournalOnRepeat, buildJournalTopArtists, taste } from "@/lib/taste";
 import type { ShelfData, Track } from "@/lib/types";
 import { CheckIcon, HeartIcon, ListIcon, MoreIcon, PlayIcon, TrashIcon } from "./Icons";
 import { AuthorView } from "./AuthorView";
@@ -130,6 +130,7 @@ function TrackRows({
   showViews = true,
   showSimilar = false,
   showPlayedAt = false,
+  showPlayCount = false,
   showDelete = false,
   playlistId = null,
 }: {
@@ -139,6 +140,7 @@ function TrackRows({
   showViews?: boolean;
   showSimilar?: boolean;
   showPlayedAt?: boolean;
+  showPlayCount?: boolean;
   showDelete?: boolean;
   playlistId?: string | null;
 }) {
@@ -181,6 +183,9 @@ function TrackRows({
               </div>
               <div className="t-artist">
                 {track.artist}
+                {showPlayCount && typeof track.playCount === "number" && track.playCount > 1 && (
+                  <span className="journal-time"> · {track.playCount} plays</span>
+                )}
                 {showPlayedAt && track.playedAt && (
                   <span className="journal-time"> · {new Date(track.playedAt).toLocaleString()}</span>
                 )}
@@ -271,6 +276,27 @@ function EmptyState({ title, text }: { title: string; text: string }) {
   );
 }
 
+function CoverMosaic({ tracks }: { tracks: Track[] }) {
+  const tiles = tracks.slice(0, 4);
+  if (!tiles.length) {
+    return (
+      <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", color: "#8b9099" }}>
+        <ListIcon />
+      </div>
+    );
+  }
+  if (tiles.length < 4) {
+    return <ThumbImg src={tiles[0].thumbnail} />;
+  }
+  return (
+    <div className="collage-2x2" aria-hidden="true">
+      {tiles.map((t, i) => (
+        <ThumbImg key={`${t.id}-${i}`} src={t.thumbnail} />
+      ))}
+    </div>
+  );
+}
+
 type SponsorEntry = {
   id: string;
   name: string;
@@ -304,7 +330,7 @@ function sponsorTone(name: string): string {
 }
 
 function HomeView() {
-  const { runSearch, registerList, setView } = useTarang();
+  const { store, runSearch, registerList, setView, savePlaylistFromTracks } = useTarang();
   const [shelves, setShelves] = useState<ShelfData[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -312,6 +338,11 @@ function HomeView() {
   const [sponsorCount, setSponsorCount] = useState(0);
   const [sponsorsExpanded, setSponsorsExpanded] = useState(false);
   const [isWarm, setIsWarm] = useState(false);
+
+  const onRepeatTracks = useMemo(
+    () => buildJournalOnRepeat(store.journal, store.liked, 20),
+    [store.journal, store.liked],
+  );
 
   useEffect(() => {
     let active = true;
@@ -332,7 +363,10 @@ function HomeView() {
   useEffect(() => {
     let cancelled = false;
     const profile = taste.profile();
-    const warm = profile.plays >= 3 || profile.likes >= 1;
+    const persisted = loadStore();
+    const journalSnap = persisted.journal;
+    const likedSnap = persisted.liked;
+    const warm = profile.plays >= 3 || profile.likes >= 1 || journalSnap.length >= 3;
     setIsWarm(warm);
 
     const loadHome = async () => {
@@ -340,11 +374,17 @@ function HomeView() {
       setErrorMsg(null);
       try {
         if (warm) {
-          const seeds = taste.seedsFor(2);
-          const last = taste.lastPlayed();
+          const topArtists = buildJournalTopArtists(journalSnap, likedSnap, 3);
+          const seeds = topArtists.length ? topArtists.map((a) => a.name) : taste.seedsFor(3);
+          const last = taste.lastPlayed() || journalSnap[0] || null;
+          const repeatPool = buildJournalOnRepeat(journalSnap, likedSnap, 5);
+          const repeatAnchor = repeatPool.find((t) => t.id !== last?.id) || null;
           const results = await Promise.all([
             last
               ? api<{ tracks: Track[] }>(`/api/related?id=${encodeURIComponent(last.id)}&limit=26`).catch(() => ({ tracks: [] }))
+              : Promise.resolve({ tracks: [] as Track[] }),
+            repeatAnchor
+              ? api<{ tracks: Track[] }>(`/api/related?id=${encodeURIComponent(repeatAnchor.id)}&limit=20`).catch(() => ({ tracks: [] }))
               : Promise.resolve({ tracks: [] as Track[] }),
             ...seeds.map((name) =>
               api<{ tracks: Track[] }>(`/api/search?q=${encodeURIComponent(`${name} songs`)}&limit=14`).catch(() => ({
@@ -360,8 +400,9 @@ function HomeView() {
           if (cancelled) return;
 
           const related = results[0].tracks || [];
-          const artistPools = results.slice(1, 1 + seeds.length).map((r: any) => (r.tracks as Track[]) || []);
-          const homeRes = results[1 + seeds.length] as any;
+          const repeatRelated = results[1].tracks || [];
+          const artistPools = results.slice(2, 2 + seeds.length).map((r: any) => (r.tracks as Track[]) || []);
+          const homeRes = results[2 + seeds.length] as any;
           const curated = homeRes?.shelves || [];
           const homeCountry = typeof homeRes?.country === "string" && homeRes.country ? homeRes.country : "IN";
           const homeCountryName = typeof homeRes?.countryName === "string" && homeRes.countryName ? homeRes.countryName : "your region";
@@ -370,9 +411,22 @@ function HomeView() {
           const latestHindiShelf = curated.find((s: any) => s.key === "latest-hindi" || s.key === "pop");
           const freshPool = [...(trendingShelf?.tracks || []), ...(latestHindiShelf?.tracks || [])];
 
-          const pool = [...related, ...artistPools.flat(), ...freshPool];
-          const forYou = taste.rank(pool, { limit: 16 });
-          const because = last ? taste.rank(related, { seed: last as Track, excludeIds: [last.id], limit: 14 }) : [];
+          const rawPool = [...related, ...repeatRelated, ...artistPools.flat(), ...freshPool];
+          const seenPool = new Set<string>();
+          const cleanPool = rawPool.filter((t) => {
+            if (!t?.id || seenPool.has(t.id) || AVOIDED_RECOMMENDATION_VARIANTS.test(t.title || "")) return false;
+            seenPool.add(t.id);
+            return true;
+          });
+          const recentIds = journalSnap.slice(0, 12).map((t) => t.id);
+          const forYou = taste.rank(cleanPool, { excludeIds: recentIds, limit: 18 });
+          const becauseRaw = related.filter(
+            (t) =>
+              t?.id &&
+              (!last || !sameRecommendedSong(t, last as Track)) &&
+              !AVOIDED_RECOMMENDATION_VARIANTS.test(t.title || ""),
+          );
+          const because = last ? taste.rank(becauseRaw, { seed: last as Track, excludeIds: [last.id], limit: 14 }) : [];
 
           const nextShelves: ShelfData[] = [];
           const pushTrending = () => {
@@ -636,6 +690,29 @@ function HomeView() {
                 <Shelf tracks={shelf.tracks} listKey={shelf.key} />
               </section>
               {idx === 0 && sponsorsBlock}
+              {idx === 0 && onRepeatTracks.length >= 3 && (
+                <section className="section">
+                  <div className="section-head">
+                    <div>
+                      <h2>On Repeat · Auto Mix</h2>
+                      <p>Songs you play most from your journal · auto-updated</p>
+                    </div>
+                    <div className="pl-actions">
+                      <button
+                        className="more"
+                        type="button"
+                        onClick={() => savePlaylistFromTracks("On Repeat · Most Played", onRepeatTracks)}
+                      >
+                        Save playlist
+                      </button>
+                      <button className="more" type="button" onClick={() => setView("on-repeat")}>
+                        See all
+                      </button>
+                    </div>
+                  </div>
+                  <Shelf tracks={registerList("on-repeat-home", onRepeatTracks)} listKey="on-repeat-home" />
+                </section>
+              )}
             </div>
           ))}
         </div>
@@ -705,15 +782,17 @@ function SearchView() {
 }
 
 function LibraryView() {
-  const { store, playFromList, setView, openNewPlaylistModal, resetTaste, runSearch } = useTarang();
+  const { store, playFromList, setView, openNewPlaylistModal, savePlaylistFromTracks, resetTaste, runSearch } = useTarang();
   const liked = Object.values(store.liked).filter(Boolean);
   const downloads = Object.values(store.downloads).filter(Boolean);
   const playlists = store.playlists;
   const journal = store.journal.slice(0, 200);
+  const onRepeatTracks = useMemo(() => buildJournalOnRepeat(store.journal, store.liked, 25), [store.journal, store.liked]);
+  const topRepeated = useMemo(() => onRepeatTracks.filter((t) => t.playCount >= 2).slice(0, 6), [onRepeatTracks]);
 
   const profile = taste.profile();
   const stats = taste.stats();
-  const artists = taste.topArtists(6);
+  const artists = buildJournalTopArtists(store.journal, store.liked, 6);
   const scripts = [...profile.scripts.entries()]
     .filter(([, score]) => score > 0)
     .sort((a, b) => b[1] - a[1])
@@ -842,15 +921,33 @@ function LibraryView() {
           <div>
             <h2>Playlists</h2>
             <p>
-              {playlists.length} {playlists.length === 1 ? "playlist" : "playlists"}
+              {playlists.length + (onRepeatTracks.length ? 1 : 0)}{" "}
+              {playlists.length + (onRepeatTracks.length ? 1 : 0) === 1 ? "playlist" : "playlists"}
             </p>
           </div>
           <button className="more" id="inlineNewPlaylist" onClick={() => openNewPlaylistModal(null)}>
             New playlist
           </button>
         </div>
-        {playlists.length ? (
+        {playlists.length || onRepeatTracks.length ? (
           <div className="shelf" style={{ gridAutoColumns: 190 }}>
+            {onRepeatTracks.length > 0 && (
+              <div
+                className="card"
+                tabIndex={0}
+                role="button"
+                onClick={() => setView("on-repeat")}
+              >
+                <div className="cover-wrap" style={{ background: "linear-gradient(145deg,#252d14,#12151a)" }}>
+                  <CoverMosaic tracks={onRepeatTracks} />
+                  <span className="pl-auto-badge">AUTO</span>
+                </div>
+                <p className="c-title">On Repeat</p>
+                <p className="c-sub">
+                  {onRepeatTracks.length} most-played {onRepeatTracks.length === 1 ? "song" : "songs"}
+                </p>
+              </div>
+            )}
             {playlists.map((pl) => (
               <div
                 key={pl.id}
@@ -860,9 +957,7 @@ function LibraryView() {
                 onClick={() => setView("playlist", { id: pl.id })}
               >
                 <div className="cover-wrap" style={{ background: "linear-gradient(150deg,#232830,#12151a)" }}>
-                  <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", color: "#8b9099" }}>
-                    <ListIcon />
-                  </div>
+                  <CoverMosaic tracks={pl.tracks} />
                 </div>
                 <p className="c-title">{pl.name}</p>
                 <p className="c-sub">
@@ -882,7 +977,47 @@ function LibraryView() {
             <h2>Listening journal</h2>
             <p>{journal.length} individual plays · saved on this device</p>
           </div>
+          {onRepeatTracks.length > 0 && (
+            <div className="pl-actions">
+              <button
+                className="more"
+                type="button"
+                onClick={() => playFromList(onRepeatTracks, 0, "on-repeat-journal")}
+              >
+                Play top songs
+              </button>
+              <button
+                className="more"
+                type="button"
+                onClick={() => savePlaylistFromTracks("On Repeat · Most Played", onRepeatTracks)}
+              >
+                Save as playlist
+              </button>
+            </div>
+          )}
         </div>
+        {topRepeated.length > 0 && (
+          <div className="journal-top-strip">
+            <span className="taste-label" style={{ marginRight: 4 }}>Most played</span>
+            {topRepeated.map((t) => (
+              <button
+                key={`top-${t.id}`}
+                type="button"
+                className="journal-top-chip"
+                onClick={() =>
+                  playFromList(
+                    onRepeatTracks,
+                    Math.max(0, onRepeatTracks.findIndex((x) => x.id === t.id)),
+                    "on-repeat-journal",
+                  )
+                }
+              >
+                <span>{t.title}</span>
+                <b>{t.playCount}×</b>
+              </button>
+            ))}
+          </div>
+        )}
         {journal.length ? (
           <TrackRows tracks={journal} listKey="journal" showViews={false} showPlayedAt />
         ) : (
@@ -1027,12 +1162,81 @@ function DownloadsView() {
   );
 }
 
+function OnRepeatView() {
+  const { store, playFromList, savePlaylistFromTracks, setView } = useTarang();
+  const tracks = useMemo(() => buildJournalOnRepeat(store.journal, store.liked, 30), [store.journal, store.liked]);
+
+  return (
+    <>
+      <div className="greeting" style={{ display: "flex", gap: 22, alignItems: "flex-end", flexWrap: "wrap" }}>
+        <div
+          className="cover-wrap"
+          style={{
+            width: 140,
+            height: 140,
+            flex: "none",
+            borderRadius: 14,
+            overflow: "hidden",
+            position: "relative",
+            border: "1px solid var(--line-2)",
+            background: "linear-gradient(145deg,#252d14,#12151a)",
+          }}
+        >
+          <CoverMosaic tracks={tracks} />
+        </div>
+        <div>
+          <span className="eyebrow">Auto Playlist · Listening Journal</span>
+          <h1 style={{ marginTop: 6 }}>
+            On <span className="serif">repeat.</span>
+          </h1>
+          <p>
+            {tracks.length} top {tracks.length === 1 ? "song" : "songs"} ranked automatically from what you listen to most
+          </p>
+        </div>
+      </div>
+
+      <div className="section-head" style={{ marginTop: 26 }}>
+        <div className="pl-actions">
+          <button
+            className="more"
+            onClick={() => {
+              if (!tracks.length) return;
+              const list = store.shuffle ? [...tracks].sort(() => Math.random() - 0.5) : tracks;
+              playFromList(list, 0, "on-repeat-full");
+            }}
+          >
+            Play all
+          </button>
+          {tracks.length > 0 && (
+            <button
+              className="more"
+              onClick={() => {
+                const id = savePlaylistFromTracks("On Repeat · Most Played", tracks);
+                if (id) setView("playlist", { id });
+              }}
+            >
+              Save to my playlists
+            </button>
+          )}
+        </div>
+      </div>
+
+      {tracks.length ? (
+        <TrackRows tracks={tracks} listKey="on-repeat-full" showViews={false} showPlayCount />
+      ) : (
+        <EmptyState title="No top songs yet" text="Listen to a few tracks and your personal On Repeat playlist will appear here automatically." />
+      )}
+    </>
+  );
+}
+
 export function ActiveView() {
   const { view, viewParams, setView } = useTarang();
   if (view === "search") return <SearchView />;
   if (view === "library") return <LibraryView />;
   if (view === "liked") return <LikedView />;
   if (view === "playlist") return <PlaylistView id={viewParams.id} />;
+  if (view === "on-repeat") return <OnRepeatView />;
   if (view === "downloads") return <DownloadsView />;
   if (view === "author") return <AuthorView />;
   if (view === "feedback") return <FeedbackView />;

@@ -8,6 +8,7 @@ export interface Track {
   downloadedAt?: number;
   sizeBytes?: number;
   playedAt?: number;
+  playCount?: number;
   liked?: boolean;
   _score?: number;
 }
@@ -87,4 +88,14 @@ export interface ToastItem {
   kind: "" | "ok" | "err" | "downloading";
 }
 
-export type ViewName = "home" | "search" | "library" | "liked" | "playlist" | "downloads" | "author" | "feedback" | "support";
+export type ViewName =
+  | "home"
+  | "search"
+  | "library"
+  | "liked"
+  | "playlist"
+  | "on-repeat"
+  | "downloads"
+  | "author"
+  | "feedback"
+  | "support";

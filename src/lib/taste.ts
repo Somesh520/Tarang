@@ -1,3 +1,4 @@
+import { recommendationIdentity, upgradeThumbnail } from "./store";
 import type { Track } from "./types";
 
 const KEY = "tarang.taste.v2";
@@ -112,6 +113,24 @@ function add(map: Map<string, number>, key: string, value: number) {
   map.set(key, (map.get(key) || 0) + value);
 }
 
+const UNKNOWN_ARTIST_SET = new Set(["unknown", "unknown artist", "various artists", ""]);
+
+export function splitArtistNames(raw: string | undefined): string[] {
+  const parts = String(raw || "")
+    .split(/(?:\s*,\s*|\s+&\s+|\s+\b(?:feat\.?|ft\.?|featuring|with)\b\s*|\s*[•·/×]\s*)/i)
+    .map((part) => part.replace(/\s*-\s*topic$/i, "").trim())
+    .filter((part) => part.length > 1 && !UNKNOWN_ARTIST_SET.has(part.toLowerCase()));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    const key = part.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(part);
+  }
+  return out;
+}
+
 function snapshotTrack(track: Track | null | undefined) {
   if (!track || !track.id) return null;
   return {
@@ -164,9 +183,11 @@ export const taste = {
   profile() {
     ensureLoaded();
     const artists = new Map<string, number>();
+    const artistDisplay = new Map<string, string>();
     const terms = new Map<string, number>();
     const scripts = new Map<string, number>();
     const recent = new Map<string, number>();
+    const trackBalance = new Map<string, number>();
     let plays = 0;
     let completions = 0;
     let skips = 0;
@@ -186,21 +207,40 @@ export const taste = {
       if (event.type === "skip") skips += 1;
       if (event.type === "like") likes += 1;
 
-      add(artists, event.artist, weight);
+      add(trackBalance, event.id, weight);
+
+      const artistParts = splitArtistNames(event.artist);
+      if (artistParts.length) {
+        const share = weight / Math.min(artistParts.length, 2);
+        for (const name of artistParts) {
+          const key = name.toLowerCase();
+          add(artists, key, share);
+          if (!artistDisplay.has(key)) artistDisplay.set(key, name);
+        }
+      }
       recent.set(event.id, Math.max(recent.get(event.id) || 0, event.ts));
 
       for (const token of tokenize(event.title)) add(terms, token, weight * 0.8);
       add(scripts, detectScript(event.title), weight * 0.6);
     }
 
-    const sortedArtists = [...artists.entries()].sort((a, b) => b[1] - a[1]);
+    for (const search of db.searches) {
+      const age = decay(search.ts);
+      for (const token of tokenize(search.q)) add(terms, token, 0.55 * age);
+    }
+
+    const sortedArtists: [string, number][] = [...artists.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([key, score]) => [artistDisplay.get(key) || key, score]);
     const sortedTerms = [...terms.entries()].sort((a, b) => b[1] - a[1]);
 
     return {
       artists,
+      artistDisplay,
       terms,
       scripts,
       recent,
+      trackBalance,
       sortedArtists,
       sortedTerms,
       plays,
@@ -246,7 +286,7 @@ export const taste = {
     const maxScript = Math.max(1e-9, Math.max(0, ...[...profile.scripts.values()]));
 
     const seedTokens = seed ? new Set(tokenize(seed.title)) : new Set<string>();
-    const seedArtist = seed?.artist?.toLowerCase();
+    const seedArtists = new Set(splitArtistNames(seed?.artist).map((a) => a.toLowerCase()));
 
     const now = Date.now();
     const scored: { track: Track; score: number }[] = [];
@@ -255,7 +295,12 @@ export const taste = {
       if (!track || !track.id || excluded.has(track.id)) continue;
       if (profile.disliked[track.id]) continue;
 
-      const artistScore = (profile.artists.get(track.artist) || 0) / maxArtist;
+      const trackArtists = splitArtistNames(track.artist);
+      let artistScore = 0;
+      for (const name of trackArtists) {
+        const s = (profile.artists.get(name.toLowerCase()) || 0) / maxArtist;
+        if (s > artistScore) artistScore = s;
+      }
       const script = detectScript(track.title);
       const scriptScore = (profile.scripts.get(script) || 0) / maxScript;
 
@@ -269,27 +314,30 @@ export const taste = {
 
       let seedScore = 0;
       if (seed) {
-        if (seedArtist && track.artist.toLowerCase() === seedArtist) seedScore += 0.6;
+        if (trackArtists.some((a) => seedArtists.has(a.toLowerCase()))) seedScore += 0.65;
         let overlap = 0;
         for (const token of tokens) if (seedTokens.has(token)) overlap += 1;
         if (seedTokens.size) seedScore += Math.min(0.4, overlap / seedTokens.size);
       }
 
       const seenBefore = profile.recent.has(track.id);
-      const discovery = seenBefore ? 0 : 0.18;
+      const discovery = seenBefore ? 0 : 0.16;
       const liked = Boolean(track.liked);
+      const affinity = profile.trackBalance.get(track.id) || 0;
+      const completionBoost = affinity > 0 ? Math.min(0.18, affinity * 0.025) : Math.max(-0.35, affinity * 0.08);
 
       let penalty = 0;
       const lastSeen = profile.recent.get(track.id);
       if (lastSeen && now - lastSeen < 2 * 60 * 60 * 1000) penalty += 0.55;
 
       const score =
-        artistScore * 0.5 +
-        termScore * 0.24 +
+        artistScore * 0.48 +
+        termScore * 0.22 +
         scriptScore * 0.08 +
-        seedScore * 0.16 +
+        seedScore * 0.18 +
         discovery +
-        (liked ? 0.12 : 0) -
+        completionBoost +
+        (liked ? 0.14 : 0) -
         penalty;
 
       scored.push({ track, score });
@@ -300,7 +348,7 @@ export const taste = {
     const perArtist = new Map<string, number>();
     const result: Track[] = [];
     for (const row of scored) {
-      const key = row.track.artist.toLowerCase();
+      const key = (splitArtistNames(row.track.artist)[0] || row.track.artist || "").toLowerCase();
       const count = perArtist.get(key) || 0;
       if (count >= 2 && result.length < limit) continue;
       perArtist.set(key, count + 1);
@@ -328,3 +376,115 @@ export const taste = {
     persist();
   },
 };
+
+export interface RankedJournalTrack extends Track {
+  playCount: number;
+}
+
+/**
+ * Builds an auto-updating Spotify "On Repeat" style playlist directly from the
+ * user's Listening Journal + Likes + Taste completion signals.
+ */
+export function buildJournalOnRepeat(
+  journal: Track[],
+  liked: Record<string, Track>,
+  limit = 25,
+): RankedJournalTrack[] {
+  const tasteProfile = taste.profile();
+  const buckets = new Map<
+    string,
+    {
+      track: Track;
+      playCount: number;
+      latestTs: number;
+      score: number;
+    }
+  >();
+
+  for (const entry of journal) {
+    if (!entry?.id || tasteProfile.disliked[entry.id]) continue;
+    const ident = recommendationIdentity(entry);
+    const key = ident.title ? `${ident.title}::${[...ident.artist].slice(0, 2).join(",")}` : entry.id;
+    const ts = Number(entry.playedAt || 0) || Date.now();
+    const recency = decay(ts);
+    const isLiked = Boolean(liked[entry.id] || entry.liked);
+    const affinity = tasteProfile.trackBalance.get(entry.id) || 0;
+    const existing = buckets.get(key);
+
+    if (!existing) {
+      buckets.set(key, {
+        track: { ...entry, thumbnail: upgradeThumbnail(entry.thumbnail), liked: isLiked },
+        playCount: 1,
+        latestTs: ts,
+        score: 2.2 * recency + (isLiked ? 2.6 : 0) + Math.max(-1.5, affinity * 0.35),
+      });
+    } else {
+      existing.playCount += 1;
+      existing.score += 2.2 * recency;
+      if (ts > existing.latestTs) {
+        existing.latestTs = ts;
+        existing.track = { ...entry, thumbnail: upgradeThumbnail(entry.thumbnail), liked: isLiked || existing.track.liked };
+      }
+    }
+  }
+
+  for (const likedTrack of Object.values(liked)) {
+    if (!likedTrack?.id || tasteProfile.disliked[likedTrack.id]) continue;
+    const ident = recommendationIdentity(likedTrack);
+    const key = ident.title ? `${ident.title}::${[...ident.artist].slice(0, 2).join(",")}` : likedTrack.id;
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        track: { ...likedTrack, thumbnail: upgradeThumbnail(likedTrack.thumbnail), liked: true },
+        playCount: 1,
+        latestTs: 0,
+        score: 2.4,
+      });
+    }
+  }
+
+  return [...buckets.values()]
+    .sort((a, b) => {
+      const aRepeat = a.playCount >= 2 ? 1 : 0;
+      const bRepeat = b.playCount >= 2 ? 1 : 0;
+      if (bRepeat !== aRepeat) return bRepeat - aRepeat;
+      if (b.playCount !== a.playCount) return b.playCount - a.playCount;
+      if (Math.abs(b.score - a.score) > 0.05) return b.score - a.score;
+      return b.latestTs - a.latestTs;
+    })
+    .slice(0, limit)
+    .map((item) => ({ ...item.track, playCount: item.playCount }));
+}
+
+export function buildJournalTopArtists(
+  journal: Track[],
+  liked: Record<string, Track>,
+  limit = 5,
+): { name: string; score: number }[] {
+  const scores = new Map<string, number>();
+  const display = new Map<string, string>();
+  const tasteTop = taste.topArtists(limit * 2);
+  for (const entry of tasteTop) {
+    const key = entry.name.toLowerCase();
+    scores.set(key, (scores.get(key) || 0) + entry.score);
+    display.set(key, entry.name);
+  }
+  for (const entry of journal.slice(0, 200)) {
+    const weight = entry.playedAt ? 1.2 * decay(entry.playedAt) : 0.9;
+    for (const name of splitArtistNames(entry.artist)) {
+      const key = name.toLowerCase();
+      scores.set(key, (scores.get(key) || 0) + weight);
+      if (!display.has(key)) display.set(key, name);
+    }
+  }
+  for (const entry of Object.values(liked)) {
+    for (const name of splitArtistNames(entry.artist)) {
+      const key = name.toLowerCase();
+      scores.set(key, (scores.get(key) || 0) + 2.0);
+      if (!display.has(key)) display.set(key, name);
+    }
+  }
+  return [...scores.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([key, score]) => ({ name: display.get(key) || key, score }));
+}
