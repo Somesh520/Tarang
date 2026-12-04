@@ -286,12 +286,7 @@ function HomeView() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [sponsors, setSponsors] = useState<SponsorEntry[]>([]);
   const [sponsorCount, setSponsorCount] = useState(0);
-  const [warmInfo, setWarmInfo] = useState<{ warm: boolean; plays: number; seeds: string[] }>({
-    warm: false,
-    plays: 0,
-    seeds: HOME_QUICK,
-  });
-  const [regionName, setRegionName] = useState<string>("");
+  const [isWarm, setIsWarm] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -313,11 +308,7 @@ function HomeView() {
     let cancelled = false;
     const profile = taste.profile();
     const warm = profile.plays >= 3 || profile.likes >= 1;
-    setWarmInfo({
-      warm,
-      plays: profile.plays,
-      seeds: warm ? taste.seedsFor(4) : HOME_QUICK,
-    });
+    setIsWarm(warm);
 
     const loadHome = async () => {
       setLoading(true);
@@ -349,7 +340,6 @@ function HomeView() {
           const curated = homeRes?.shelves || [];
           const homeCountry = typeof homeRes?.country === "string" && homeRes.country ? homeRes.country : "IN";
           const homeCountryName = typeof homeRes?.countryName === "string" && homeRes.countryName ? homeRes.countryName : "your region";
-          setRegionName(homeCountryName);
 
           const trendingShelf = curated.find((s: any) => s.key === "trending");
           const latestHindiShelf = curated.find((s: any) => s.key === "latest-hindi" || s.key === "pop");
@@ -434,7 +424,6 @@ function HomeView() {
             "/api/home?limit=4",
           );
           if (cancelled) return;
-          if (data.countryName) setRegionName(data.countryName);
           const initial = (data.shelves || [])
             .filter((s) => s.tracks.length)
             .map((s) => ({
@@ -480,68 +469,44 @@ function HomeView() {
     };
   }, [registerList]);
 
-  const hour = new Date().getHours();
-  const greeting = hour < 5 ? "Still up" : hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
+  const sponsorsBlock = (
+    <section className="section sponsors-section" aria-label="Tarang Sponsors">
+      <div className="sponsors-wall">
+        <div className="sponsors-inline">
+          <span className="sponsors-eyebrow">
+            {sponsors.length > 0 ? `★ Sponsors (${sponsorCount})` : "★ Sponsors"}
+          </span>
+          {sponsors.length > 0 ? (
+            <div className="sponsors-pills">
+              {sponsors.map((sp) => (
+                <span
+                  key={sp.id}
+                  className="sponsor-chip"
+                  title={sp.note ? `${sp.name}: "${sp.note}"` : sp.name}
+                >
+                  <span className="sponsor-avatar" aria-hidden="true">
+                    {sp.name.trim().charAt(0).toUpperCase() || "S"}
+                  </span>
+                  <strong>{sp.name}</strong>
+                </span>
+              ))}
+            </div>
+          ) : (
+            <span className="sponsors-empty-copy">
+              Support hosting to keep Tarang ad-free &amp; feature your name here.
+            </span>
+          )}
+        </div>
+        <button className="sponsor-cta-btn" type="button" onClick={() => setView("support")}>
+          <HeartIcon filled />
+          <span>Support Server</span>
+        </button>
+      </div>
+    </section>
+  );
 
   return (
     <>
-      <div className="greeting">
-        <span className="eyebrow">
-          {warmInfo.warm
-            ? `Tuned to your last ${warmInfo.plays} plays${regionName ? ` · ${regionName}` : ""}`
-            : `Tarang · ${regionName ? `${regionName} charts` : "instant music"}`}
-        </span>
-        <h1>
-          {greeting}, <span className="serif">listener.</span>
-        </h1>
-        <p>
-          {warmInfo.warm
-            ? "Recommendations from YouTube's watch-next graph, re-ranked on this device by what you actually finish, skip and like."
-            : "Ad-free direct audio streaming with offline browser caching and group Jam sync. Play a few tracks to train your personal feed."}
-        </p>
-        <div className="chips">
-          {warmInfo.seeds.map((q) => (
-            <button key={q} onClick={() => void runSearch(q)}>
-              {q}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <section className="section sponsors-section" aria-label="Tarang Sponsors">
-        <div className="sponsors-wall">
-          <div className="sponsors-inline">
-            <span className="sponsors-eyebrow">
-              {sponsors.length > 0 ? `★ Sponsors (${sponsorCount})` : "★ Sponsors"}
-            </span>
-            {sponsors.length > 0 ? (
-              <div className="sponsors-pills">
-                {sponsors.map((sp) => (
-                  <span
-                    key={sp.id}
-                    className="sponsor-chip"
-                    title={sp.note ? `${sp.name}: "${sp.note}"` : sp.name}
-                  >
-                    <span className="sponsor-avatar" aria-hidden="true">
-                      {sp.name.trim().charAt(0).toUpperCase() || "S"}
-                    </span>
-                    <strong>{sp.name}</strong>
-                  </span>
-                ))}
-              </div>
-            ) : (
-              <span className="sponsors-empty-copy">
-                Support hosting to keep Tarang ad-free &amp; feature your name here.
-              </span>
-            )}
-          </div>
-          <button className="sponsor-cta-btn" type="button" onClick={() => setView("support")}>
-            <HeartIcon filled />
-            <span>Support Server</span>
-          </button>
-        </div>
-      </section>
-
       {loading ? (
         <div id="shelves">
           {[0, 1, 2].map((i) => (
@@ -552,12 +517,18 @@ function HomeView() {
           ))}
         </div>
       ) : errorMsg ? (
-        <EmptyState title="Couldn't load the shelves" text={errorMsg} />
+        <>
+          <EmptyState title="Couldn't load the shelves" text={errorMsg} />
+          {sponsorsBlock}
+        </>
       ) : !shelves.length ? (
-        <EmptyState title="Nothing to recommend yet" text="Play a few more tracks and this page will fill in." />
+        <>
+          <EmptyState title="Nothing to recommend yet" text="Play a few more tracks and this page will fill in." />
+          {sponsorsBlock}
+        </>
       ) : (
         <div id="shelves">
-          {!warmInfo.warm && (
+          {!isWarm && (
             <section className="section">
               <div className="taste-hint">
                 <span className="dot" />
@@ -571,21 +542,24 @@ function HomeView() {
               </div>
             </section>
           )}
-          {shelves.map((shelf) => (
-            <section key={shelf.key} className="section">
-              <div className="section-head">
-                <div>
-                  <h2>{shelf.title}</h2>
-                  <p>{shelf.subtitle}</p>
+          {shelves.map((shelf, idx) => (
+            <div key={shelf.key}>
+              <section className="section">
+                <div className="section-head">
+                  <div>
+                    <h2>{shelf.title}</h2>
+                    <p>{shelf.subtitle}</p>
+                  </div>
+                  {shelf.query && (
+                    <button className="more" onClick={() => void runSearch(shelf.query!)}>
+                      See all
+                    </button>
+                  )}
                 </div>
-                {shelf.query && (
-                  <button className="more" onClick={() => void runSearch(shelf.query!)}>
-                    See all
-                  </button>
-                )}
-              </div>
-              <Shelf tracks={shelf.tracks} listKey={shelf.key} />
-            </section>
+                <Shelf tracks={shelf.tracks} listKey={shelf.key} />
+              </section>
+              {idx === 0 && sponsorsBlock}
+            </div>
           ))}
         </div>
       )}

@@ -260,6 +260,7 @@ img{display:block;max-width:100%}
 .greeting p{margin:10px 0 0;color:#93989f;font-size:14.5px;max-width:56ch;overflow-wrap:anywhere}
 
 .section{margin-top:38px;min-width:0;width:100%;max-width:100%}
+#shelves>:first-child .section:first-child,#shelves>.section:first-child{margin-top:8px}
 .section-head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px;min-width:0}
 .section-head>div{min-width:0;flex:1 1 200px}
 .section-head h2{margin:0;font-size:19px;letter-spacing:-.025em;font-weight:650;overflow-wrap:anywhere}
@@ -1122,7 +1123,7 @@ body.stage-open{overflow:hidden}
 .support-thanks-id{font-size:12px;color:var(--muted)}
 .support-thanks-id code{color:var(--text);font-family:monospace}
 
-.sponsors-section{margin-top:0;margin-bottom:14px}
+.sponsors-section{margin-top:26px;margin-bottom:0}
 .sponsors-wall{
   padding:10px 14px;border-radius:14px;
   border:1px solid rgba(250,204,21,.34);
