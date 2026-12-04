@@ -309,8 +309,11 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const activeSlotRef = useRef<0 | 1>(0);
   const standbyUnlockedRef = useRef(false);
   const standbyUnlockingRef = useRef(false);
-  const stagedTrackRef = useRef<{ slot: 0 | 1; trackId: string } | null>(null);
+  const stagedTrackRef = useRef<{ slot: 0 | 1; trackId: string; blobUrl: string } | null>(null);
+  const slotBlobUrlsRef = useRef<[string | null, string | null]>([null, null]);
+  const prefetchStateRef = useRef<{ id: string; abort: AbortController } | null>(null);
   const keepaliveCtxRef = useRef<AudioContext | null>(null);
+  const keepaliveAudioRef = useRef<HTMLAudioElement | null>(null);
   const keepaliveRunningRef = useRef(false);
   const transitioningAudioRef = useRef(false);
   const lastMediaPosUpdateRef = useRef(0);
@@ -889,24 +892,47 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const startAudioKeepalive = useCallback(() => {
     try {
       const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!Ctx) return;
       let ctx = keepaliveCtxRef.current;
-      if (!ctx || ctx.state === "closed") {
+      let kaEl = keepaliveAudioRef.current;
+
+      if (!kaEl) {
+        kaEl = new Audio();
+        kaEl.setAttribute("playsinline", "");
+        kaEl.preload = "auto";
+        kaEl.loop = true;
+        kaEl.volume = 0.25;
+        keepaliveAudioRef.current = kaEl;
+      }
+
+      if (Ctx && (!ctx || ctx.state === "closed")) {
         ctx = new Ctx();
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.type = "sine";
         osc.frequency.value = 18;
-        // ~ -70 dB (~10 LSB in 16-bit PCM): inaudible to ears, yet prevents Android HAL from marking the sink silent
-        gain.gain.value = 0.0003;
+        // ~ -80 dB total with volume 0.25: completely inaudible, yet keeps Android MediaPlaybackService & network awake
+        gain.gain.value = 0.0004;
         osc.connect(gain);
-        gain.connect(ctx.destination);
+        if (typeof ctx.createMediaStreamDestination === "function") {
+          const dest = ctx.createMediaStreamDestination();
+          gain.connect(dest);
+          kaEl.srcObject = dest.stream;
+        } else {
+          gain.connect(ctx.destination);
+          kaEl.src = buildSilentWavDataUri();
+        }
         osc.start();
         keepaliveCtxRef.current = ctx;
+      } else if (!Ctx && !kaEl.getAttribute("src")) {
+        kaEl.src = buildSilentWavDataUri();
       }
+
       keepaliveRunningRef.current = true;
-      if (ctx.state === "suspended") {
+      if (ctx && ctx.state === "suspended") {
         void ctx.resume().catch(() => {});
+      }
+      if (kaEl.paused) {
+        void kaEl.play().catch(() => {});
       }
     } catch {
       /* ignore Web Audio restrictions */
@@ -915,6 +941,10 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
 
   const pauseAudioKeepalive = useCallback(() => {
     keepaliveRunningRef.current = false;
+    const kaEl = keepaliveAudioRef.current;
+    if (kaEl && !kaEl.paused) {
+      kaEl.pause();
+    }
     const ctx = keepaliveCtxRef.current;
     if (ctx && ctx.state === "running") {
       void ctx.suspend().catch(() => {});
@@ -936,12 +966,57 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     ) {
       return;
     }
-    stagedTrackRef.current = { slot: standbySlot, trackId: track.id };
-    standby.preload = "auto";
-    standby.muted = storeRef.current.muted;
-    standby.volume = storeRef.current.muted ? 0 : storeRef.current.volume;
-    standby.src = `/api/stream?id=${encodeURIComponent(track.id)}&prefetch=1`;
-    standby.load();
+    if (prefetchStateRef.current?.id === track.id) {
+      return;
+    }
+    if (prefetchStateRef.current) {
+      prefetchStateRef.current.abort.abort();
+      prefetchStateRef.current = null;
+    }
+    if (stagedTrackRef.current && stagedTrackRef.current.trackId !== track.id) {
+      URL.revokeObjectURL(stagedTrackRef.current.blobUrl);
+      stagedTrackRef.current = null;
+    }
+
+    const ac = new AbortController();
+    const targetId = track.id;
+    prefetchStateRef.current = { id: targetId, abort: ac };
+
+    fetch(`/api/stream?id=${encodeURIComponent(targetId)}&prefetch=1`, { signal: ac.signal })
+      .then(async (res) => {
+        if (!res.ok) {
+          if (prefetchStateRef.current?.id === targetId) prefetchStateRef.current = null;
+          return;
+        }
+        const blob = await res.blob();
+        if (ac.signal.aborted || !blob.size) {
+          if (prefetchStateRef.current?.id === targetId) prefetchStateRef.current = null;
+          return;
+        }
+        const blobUrl = URL.createObjectURL(blob);
+        // Never touch whichever slot is currently playing; stage strictly on standby if still needed
+        const curPool = audioPoolRef.current;
+        const curStandbySlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
+        if (!curPool || upcomingTrackRef.current?.id !== targetId || standbyUnlockingRef.current) {
+          URL.revokeObjectURL(blobUrl);
+          if (prefetchStateRef.current?.id === targetId) prefetchStateRef.current = null;
+          return;
+        }
+        if (stagedTrackRef.current) {
+          URL.revokeObjectURL(stagedTrackRef.current.blobUrl);
+        }
+        const standbyEl = curPool[curStandbySlot];
+        stagedTrackRef.current = { slot: curStandbySlot, trackId: targetId, blobUrl };
+        standbyEl.preload = "auto";
+        standbyEl.muted = storeRef.current.muted;
+        standbyEl.volume = storeRef.current.muted ? 0 : storeRef.current.volume;
+        standbyEl.src = blobUrl;
+        standbyEl.load();
+        if (prefetchStateRef.current?.id === targetId) prefetchStateRef.current = null;
+      })
+      .catch(() => {
+        if (prefetchStateRef.current?.id === targetId) prefetchStateRef.current = null;
+      });
   }, []);
 
   const unlockStandbyOnce = useCallback(() => {
@@ -1102,22 +1177,48 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       const prevAudio = pool[prevSlot];
       const nextSlot: 0 | 1 = prevAudio.getAttribute("src") ? (prevSlot === 0 ? 1 : 0) : prevSlot;
       const audio = pool[nextSlot];
-      const isPreStaged =
+      const staged = stagedTrackRef.current;
+      const isPreStaged = Boolean(
         nextSlot !== prevSlot &&
-        stagedTrackRef.current?.slot === nextSlot &&
-        stagedTrackRef.current?.trackId === cleanTrack.id &&
-        !audio.error &&
-        audio.readyState >= 1;
+          staged &&
+          staged.slot === nextSlot &&
+          staged.trackId === cleanTrack.id &&
+          !audio.error,
+      );
 
       activeSlotRef.current = nextSlot;
       audioRef.current = audio;
-      stagedTrackRef.current = null;
+
+      if (isPreStaged && staged) {
+        stagedTrackRef.current = null;
+        if (slotBlobUrlsRef.current[nextSlot]) {
+          URL.revokeObjectURL(slotBlobUrlsRef.current[nextSlot]!);
+        }
+        slotBlobUrlsRef.current[nextSlot] = staged.blobUrl;
+      } else {
+        if (prefetchStateRef.current) {
+          prefetchStateRef.current.abort.abort();
+          prefetchStateRef.current = null;
+        }
+        if (staged && staged.trackId !== cleanTrack.id) {
+          URL.revokeObjectURL(staged.blobUrl);
+          stagedTrackRef.current = null;
+        }
+        if (slotBlobUrlsRef.current[nextSlot]) {
+          URL.revokeObjectURL(slotBlobUrlsRef.current[nextSlot]!);
+          slotBlobUrlsRef.current[nextSlot] = null;
+        }
+        if (staged && staged.trackId === cleanTrack.id) {
+          stagedTrackRef.current = null;
+          slotBlobUrlsRef.current[nextSlot] = staged.blobUrl;
+          audio.src = staged.blobUrl;
+        } else {
+          audio.src = `/api/stream?id=${encodeURIComponent(cleanTrack.id)}`;
+        }
+      }
+
       audio.muted = storeRef.current.muted;
       audio.volume = storeRef.current.muted ? 0 : storeRef.current.volume;
-
-      if (!isPreStaged) {
-        audio.src = `/api/stream?id=${encodeURIComponent(cleanTrack.id)}`;
-      }
 
       if (watchdogRef.current) clearTimeout(watchdogRef.current);
       watchdogRef.current = setTimeout(() => {
@@ -1156,6 +1257,10 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           prevAudio.pause();
           prevAudio.removeAttribute("src");
           prevAudio.load();
+          if (slotBlobUrlsRef.current[prevSlot]) {
+            URL.revokeObjectURL(slotBlobUrlsRef.current[prevSlot]!);
+            slotBlobUrlsRef.current[prevSlot] = null;
+          }
         }
       };
 
@@ -1688,6 +1793,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     audioPoolRef.current = pool;
     activeSlotRef.current = 0;
     audioRef.current = pool[0];
+    const slotBlobUrls = slotBlobUrlsRef.current;
 
     const syncMediaPosition = (el: HTMLAudioElement, dur: number, cur: number) => {
       if (!("mediaSession" in navigator) || typeof navigator.mediaSession.setPositionState !== "function") return;
@@ -1832,6 +1938,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         // Ignore standby unlock/clear errors; if standby preload errored, clear marker so it can retry
         if (!isActive()) {
           if (stagedTrackRef.current?.slot === slotIdx) {
+            URL.revokeObjectURL(stagedTrackRef.current.blobUrl);
             stagedTrackRef.current = null;
           }
           return;
@@ -1888,10 +1995,30 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     return () => {
       endTransitionBridge();
       pauseAudioKeepalive();
+      if (keepaliveAudioRef.current) {
+        keepaliveAudioRef.current.pause();
+        keepaliveAudioRef.current.srcObject = null;
+        keepaliveAudioRef.current.removeAttribute("src");
+        keepaliveAudioRef.current = null;
+      }
       if (keepaliveCtxRef.current && keepaliveCtxRef.current.state !== "closed") {
         void keepaliveCtxRef.current.close().catch(() => {});
         keepaliveCtxRef.current = null;
       }
+      if (prefetchStateRef.current) {
+        prefetchStateRef.current.abort.abort();
+        prefetchStateRef.current = null;
+      }
+      if (stagedTrackRef.current) {
+        URL.revokeObjectURL(stagedTrackRef.current.blobUrl);
+        stagedTrackRef.current = null;
+      }
+      slotBlobUrls.forEach((u, idx) => {
+        if (u) {
+          URL.revokeObjectURL(u);
+          slotBlobUrls[idx] = null;
+        }
+      });
       cleanupFns.forEach((fn) => fn());
       audioPoolRef.current = null;
       audioRef.current = null;
