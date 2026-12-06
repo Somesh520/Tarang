@@ -426,3 +426,78 @@ export async function fetchLyrics(track: Track): Promise<LyricsResult> {
     inflight.delete(key);
   }
 }
+
+const lyricSearchCache = new TtlCache<{ title: string; artist: string }[]>(300);
+
+function normalizeLyricText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/\[[^\]]+\]/g, " ")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Find candidate songs from a remembered lyric line via LRCLIB full-text search.
+ */
+export async function findSongsByLyric(
+  query: string,
+  limit = 3,
+): Promise<{ title: string; artist: string }[]> {
+  const normQuery = normalizeLyricText(query);
+  if (normQuery.length < 4) return [];
+
+  const cached = lyricSearchCache.get(normQuery);
+  if (cached) return cached.slice(0, limit);
+
+  try {
+    const res = await fetch(`${BASE}/search?${new URLSearchParams({ q: query.trim() })}`, {
+      headers: { "User-Agent": UA, Accept: "application/json" },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return [];
+    const entries = await res.json();
+    if (!Array.isArray(entries) || entries.length === 0) return [];
+
+    const qWords = normQuery.split(" ").filter((w) => w.length >= 2);
+    const scored: { title: string; artist: string; score: number }[] = [];
+    const seen = new Set<string>();
+
+    for (const entry of entries) {
+      const title = String(entry?.trackName || entry?.name || "").trim();
+      const artist = String(entry?.artistName || "").trim();
+      if (!title || entry?.instrumental) continue;
+
+      const lyricsBlob = normalizeLyricText(
+        `${entry?.plainLyrics || ""} ${entry?.syncedLyrics || ""}`,
+      );
+      if (!lyricsBlob) continue;
+
+      let pts = 0;
+      if (lyricsBlob.includes(normQuery)) {
+        pts += 120;
+      } else if (qWords.length > 0) {
+        let hits = 0;
+        for (const w of qWords) {
+          if (lyricsBlob.includes(w)) hits++;
+        }
+        const ratio = hits / qWords.length;
+        if (ratio >= 0.6) pts += Math.round(ratio * 80);
+      }
+
+      if (pts < 40) continue;
+      const dedupe = `${title.toLowerCase()}::${artist.toLowerCase()}`;
+      if (seen.has(dedupe)) continue;
+      seen.add(dedupe);
+      scored.push({ title, artist, score: pts });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    const out = scored.slice(0, Math.max(1, limit)).map(({ title, artist }) => ({ title, artist }));
+    lyricSearchCache.set(normQuery, out, 10 * 60 * 1000);
+    return out;
+  } catch {
+    return [];
+  }
+}

@@ -73,7 +73,7 @@ export function Topbar() {
           ref={searchInputRef}
           id="searchInput"
           type="search"
-          placeholder="Search songs, artists, soundtracks"
+          placeholder="Search songs, artists, or lyrics"
           autoComplete="off"
           spellCheck={false}
           value={searchQuery}

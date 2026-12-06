@@ -28,7 +28,7 @@ import {
   resolverStatus,
   ResolveError,
 } from "./resolver.ts";
-import { fetchLyrics } from "./lyrics.ts";
+import { fetchLyrics, findSongsByLyric } from "./lyrics.ts";
 import { audioHeadCacheStats, headAudio, parseQuality, prewarmTrackHead, streamAudio } from "./stream.ts";
 
 const HOME_CACHE_TTL_MS = 5 * 60_000;
@@ -440,12 +440,65 @@ export async function handleRequest(req: Request): Promise<Response> {
       const country = detectCountry(req, url);
 
       let tracks = await saavnSearch(q, limit).catch(() => []);
-      if (tracks.length < Math.min(8, limit)) {
-        const ytTracks = await searchTracks(q, limit, country).catch(() => []);
-        if (ytTracks.length) {
-          const seen = new Set(tracks.map((t) => t.id));
-          tracks = [...tracks, ...ytTracks.filter((t) => !seen.has(t.id))].slice(0, limit);
+      const qWords = q.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
+      const topTitle = tracks[0]?.title.toLowerCase() || "";
+      const hasStrongTitleHit =
+        tracks.length > 0 &&
+        qWords.length > 0 &&
+        qWords.filter((w) => topTitle.includes(w)).length / qWords.length >= 0.7;
+      const tryLyricSearch = (qWords.length >= 3 && !hasStrongTitleHit) || tracks.length < 4;
+
+      if (tryLyricSearch || tracks.length < Math.min(8, limit)) {
+        const [ytTracks, lyricHits] = await Promise.all([
+          tracks.length < Math.min(8, limit) || tryLyricSearch
+            ? searchTracks(q, limit, country).catch(() => [])
+            : Promise.resolve([]),
+          tryLyricSearch ? findSongsByLyric(q, 3).catch(() => []) : Promise.resolve([]),
+        ]);
+
+        const lyricResolved: Track[] = [];
+        if (lyricHits.length > 0) {
+          const resolvedGroups = await Promise.all(
+            lyricHits.map(async (hit) => {
+              const pair = `${hit.title} ${hit.artist}`.trim();
+              const sv = await saavnSearch(pair, 2).catch(() => []);
+              if (sv.length > 0) return sv[0];
+              const yt = await searchTracks(pair, 1, country).catch(() => []);
+              return yt[0] || null;
+            }),
+          );
+          for (const t of resolvedGroups) {
+            if (t) lyricResolved.push(t);
+          }
         }
+
+        const seen = new Set<string>();
+        const merged: Track[] = [];
+        const addUnique = (list: Track[]) => {
+          for (const t of list) {
+            if (!t?.id || seen.has(t.id)) continue;
+            seen.add(t.id);
+            merged.push(t);
+          }
+        };
+
+        // When query looks like a lyric line without a direct title hit, surface lyric matches first
+        if (!hasStrongTitleHit && lyricResolved.length > 0) {
+          addUnique(lyricResolved);
+          addUnique(tracks);
+          addUnique(ytTracks);
+        } else {
+          addUnique(tracks);
+          addUnique(lyricResolved);
+          addUnique(ytTracks);
+        }
+
+        if (merged.length < 4 && qWords.length >= 3) {
+          const ytLyric = await searchTracks(`${q} song lyrics`, 6, country).catch(() => []);
+          addUnique(ytLyric);
+        }
+
+        tracks = merged.slice(0, limit);
       }
       tracks.forEach((track) => rememberMeta(track));
       return json({ query: q, count: tracks.length, tracks });

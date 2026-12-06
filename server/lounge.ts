@@ -26,6 +26,7 @@ export interface SerializedLoungeListener {
 }
 
 const PRESENCE_TTL_MS = 60_000;
+const MESSAGE_TTL_MS = 60 * 60 * 1000;
 const MAX_MESSAGES = 80;
 
 const ADJECTIVES = [
@@ -95,12 +96,20 @@ export function sanitizeLoungeTrack(raw: unknown): Track | null {
   };
 }
 
+export function pruneMessages(now = Date.now()): void {
+  const cutoff = now - MESSAGE_TTL_MS;
+  while (messages.length > 0 && messages[0].createdAt < cutoff) {
+    messages.shift();
+  }
+}
+
 export function prunePresence(now = Date.now()): void {
   for (const [id, entry] of listeners) {
     if (now - entry.lastSeen > PRESENCE_TTL_MS) {
       listeners.delete(id);
     }
   }
+  pruneMessages(now);
 }
 
 export function activeVisitorCount(now = Date.now()): number {
@@ -126,6 +135,7 @@ export function getSerializedListeners(now = Date.now()): SerializedLoungeListen
 
 export function getLoungeSnapshot(now = Date.now()) {
   const list = getSerializedListeners(now);
+  pruneMessages(now);
   return {
     activeVisitors: list.length,
     listeners: list,
@@ -227,13 +237,16 @@ export function postLoungeMessage(input: {
     });
   }
 
+  const now = Date.now();
+  pruneMessages(now);
+
   const msg: LoungeMessage = {
-    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    id: `${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
     senderId: input.senderId,
     senderName,
     text: cleanText,
     track: cleanTrack,
-    createdAt: Date.now(),
+    createdAt: now,
   };
 
   messages.push(msg);
