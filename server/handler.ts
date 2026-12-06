@@ -78,6 +78,13 @@ import {
   subscribeJamEvents,
   updateJamRoom,
 } from "./jam.ts";
+import {
+  activeVisitorCount,
+  getLoungeSnapshot,
+  postLoungeMessage,
+  subscribeLoungeEvents,
+  updatePresence,
+} from "./lounge.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const PUBLIC_DIR = join(ROOT, "public");
@@ -87,8 +94,6 @@ const SUPPORT_FILE = join(DATA_DIR, "support.jsonl");
 const SCREENSHOTS_DIR = join(DATA_DIR, "screenshots");
 const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
 const LAUNCH_FILE = join(ROOT, "launch", "index.html");
-const PRESENCE_TTL_MS = 60_000;
-const presenceClients = new Map<string, number>();
 const feedbackLimits = new Map<string, number>();
 const recentPlayLogs = new Map<string, number>();
 const rateBuckets = new Map<string, number[]>();
@@ -230,13 +235,6 @@ async function resolveAudioId(id: string): Promise<string> {
   throw new ResolveError("BAD_ID", "Invalid track id.");
 }
 
-function activeVisitorCount(now = Date.now()): number {
-  for (const [id, lastSeen] of presenceClients) {
-    if (now - lastSeen > PRESENCE_TTL_MS) presenceClients.delete(id);
-  }
-  return presenceClients.size;
-}
-
 export async function handleRequest(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname;
@@ -275,8 +273,56 @@ export async function handleRequest(req: Request): Promise<Response> {
         return fail("BAD_PRESENCE", "A valid JSON visitor id is required.");
       }
 
-      presenceClients.set(payload.id, Date.now());
-      return json({ activeVisitors: activeVisitorCount(), country, countryName });
+      const body = payload as { id: string; name?: unknown; track?: unknown; jamCode?: unknown };
+      const activeVisitors = updatePresence({
+        id: body.id,
+        name: body.name,
+        track: body.track,
+        jamCode: body.jamCode,
+      });
+      return json({ activeVisitors, country, countryName });
+    }
+
+    if (path === "/api/lounge") {
+      if (req.method !== "GET") return fail("METHOD_NOT_ALLOWED", "Use GET.", 405);
+      return json(getLoungeSnapshot());
+    }
+
+    if (path === "/api/lounge/events") {
+      if (req.method !== "GET") return fail("METHOD_NOT_ALLOWED", "Use GET.", 405);
+      const clientId = url.searchParams.get("clientId")?.trim() || "";
+      return subscribeLoungeEvents(clientId);
+    }
+
+    if (path === "/api/lounge/chat") {
+      if (req.method !== "POST") return fail("METHOD_NOT_ALLOWED", "Use POST.", 405);
+      const limited = checkRateLimit("lounge-chat", clientIp(req), 8, 12_000);
+      if (limited) return limited;
+
+      let payload: unknown;
+      try {
+        payload = await req.json();
+      } catch {
+        return fail("BAD_CHAT", "Invalid JSON body.");
+      }
+      if (
+        !payload ||
+        typeof payload !== "object" ||
+        !("id" in payload) ||
+        typeof payload.id !== "string" ||
+        !PRESENCE_ID.test(payload.id)
+      ) {
+        return fail("BAD_CHAT", "A valid visitor id is required.");
+      }
+      const body = payload as { id: string; name?: unknown; text?: unknown; track?: unknown };
+      const res = postLoungeMessage({
+        senderId: body.id,
+        senderName: body.name,
+        text: body.text,
+        track: body.track,
+      });
+      if (!res.ok) return fail("BAD_CHAT", res.error);
+      return json({ ok: true, message: res.message });
     }
 
     if (path === "/api/home") {

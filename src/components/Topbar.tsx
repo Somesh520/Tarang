@@ -16,6 +16,8 @@ export function Topbar() {
     setSidebarCollapsed,
     presenceText,
     presenceState,
+    loungeOpen,
+    setLoungeOpen,
     regionCode,
     regionName,
     jamState,
@@ -117,16 +119,18 @@ export function Topbar() {
             {regionCode}
           </span>
         )}
-        <div
-          className="presence-status"
-          role="status"
+        <button
+          className={`presence-status${loungeOpen ? " active" : ""}`}
+          type="button"
           aria-live="polite"
+          aria-expanded={loungeOpen}
           data-state={presenceState}
-          title="Visitors who checked in during the last minute"
+          title="Open Live Lounge — see who's listening & chat"
+          onClick={() => setLoungeOpen(!loungeOpen)}
         >
           <span className="presence-dot" aria-hidden="true" />
           <span id="presenceCount">{presenceText}</span>
-        </div>
+        </button>
 
         <button
           className={`jam-btn${jamState.active ? " live" : ""}`}

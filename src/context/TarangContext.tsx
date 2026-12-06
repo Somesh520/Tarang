@@ -17,6 +17,8 @@ import type {
   AudioQualityInfo,
   JamMemberInfo,
   JamRoom,
+  LoungeListener,
+  LoungeMessage,
   LyricLine,
   LyricWordTiming,
   LyricsResponse,
@@ -229,6 +231,18 @@ interface TarangContextValue {
   leaveJam: () => void;
   syncJamAudioGesture: () => Promise<void>;
   copyText: (text: string, label?: string) => Promise<void>;
+
+  // Live Lounge (Online Listeners & Chat)
+  loungeOpen: boolean;
+  setLoungeOpen: (open: boolean) => void;
+  loungeVisitorId: string;
+  loungeName: string;
+  setLoungeName: (name: string) => void;
+  shareListening: boolean;
+  setShareListening: (share: boolean) => void;
+  loungeListeners: LoungeListener[];
+  loungeMessages: LoungeMessage[];
+  sendLoungeMessage: (text: string, includeCurrentTrack?: boolean) => Promise<boolean>;
 }
 
 const TarangContext = createContext<TarangContextValue | null>(null);
@@ -272,6 +286,13 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const [regionCode, setRegionCode] = useState("");
   const [regionName, setRegionName] = useState("");
   const [installVisible, setInstallVisible] = useState(true);
+
+  const [loungeOpen, setLoungeOpen] = useState(false);
+  const [loungeVisitorId, setLoungeVisitorId] = useState("");
+  const [loungeName, setLoungeNameState] = useState("");
+  const [shareListening, setShareListeningState] = useState(true);
+  const [loungeListeners, setLoungeListeners] = useState<LoungeListener[]>([]);
+  const [loungeMessages, setLoungeMessages] = useState<LoungeMessage[]>([]);
 
   const [current, setCurrent] = useState<Track | null>(null);
   const [audioQuality, setAudioQuality] = useState<AudioQualityInfo | null>(null);
@@ -511,40 +532,203 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     };
   }, [toast]);
 
-  // Presence polling
+  // Presence polling + Live Lounge identity/SSE
+  const presenceMetaRef = useRef<{
+    name: string;
+    share: boolean;
+    track: Track | null;
+    jamCode: string | null;
+  }>({ name: "", share: true, track: null, jamCode: null });
+
   useEffect(() => {
+    try {
+      const savedName = localStorage.getItem("tarang.loungeName.v1") || "";
+      const savedShare = localStorage.getItem("tarang.shareListening.v1");
+      if (savedName) setLoungeNameState(savedName);
+      if (savedShare === "0") setShareListeningState(false);
+    } catch {}
+    const id = getOrCreateStorageId("tarang.presence.v1");
+    setLoungeVisitorId(id);
+  }, []);
+
+  const setLoungeName = useCallback((name: string) => {
+    const clean = name.replace(/\s+/g, " ").trim().slice(0, 24);
+    setLoungeNameState(clean);
+    try {
+      if (clean) localStorage.setItem("tarang.loungeName.v1", clean);
+      else localStorage.removeItem("tarang.loungeName.v1");
+    } catch {}
+  }, []);
+
+  const setShareListening = useCallback((share: boolean) => {
+    setShareListeningState(share);
+    try {
+      localStorage.setItem("tarang.shareListening.v1", share ? "1" : "0");
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    presenceMetaRef.current = {
+      name: loungeName,
+      share: shareListening,
+      track: shareListening && current ? current : null,
+      jamCode: jamState.active ? jamState.code : null,
+    };
+  }, [loungeName, shareListening, current, jamState.active, jamState.code]);
+
+  const pingPresence = useCallback(async () => {
     const visitorId = getOrCreateStorageId("tarang.presence.v1");
+    const meta = presenceMetaRef.current;
+    try {
+      const data = await apiPost<{ activeVisitors: number; country?: string; countryName?: string }>("/api/presence", {
+        id: visitorId,
+        ...(meta.name ? { name: meta.name } : {}),
+        track: meta.track
+          ? {
+              id: meta.track.id,
+              title: meta.track.title,
+              artist: meta.track.artist,
+              duration: meta.track.duration,
+              thumbnail: meta.track.thumbnail,
+            }
+          : null,
+        jamCode: meta.jamCode,
+      });
+      const count = Number(data?.activeVisitors) || 1;
+      setPresenceText(`${count} online`);
+      setPresenceState("live");
+      if (typeof data?.country === "string" && data.country) setRegionCode(data.country);
+      if (typeof data?.countryName === "string" && data.countryName) setRegionName(data.countryName);
+    } catch {
+      setPresenceText("Online count unavailable");
+      setPresenceState("unavailable");
+    }
+  }, []);
+
+  useEffect(() => {
     let pending = false;
-    const ping = async () => {
+    const run = async () => {
       if (pending) return;
       pending = true;
       try {
-        const data = await apiPost<{ activeVisitors: number; country?: string; countryName?: string }>("/api/presence", {
-          id: visitorId,
-        });
-        const count = Number(data?.activeVisitors) || 1;
-        setPresenceText(`${count} online`);
-        setPresenceState("live");
-        if (typeof data?.country === "string" && data.country) setRegionCode(data.country);
-        if (typeof data?.countryName === "string" && data.countryName) setRegionName(data.countryName);
-      } catch {
-        setPresenceText("Online count unavailable");
-        setPresenceState("unavailable");
+        await pingPresence();
       } finally {
         pending = false;
       }
     };
-    void ping();
-    const timer = setInterval(ping, 20_000);
+    void run();
+    const timer = setInterval(run, 20_000);
     const onVis = () => {
-      if (document.visibilityState === "visible") void ping();
+      if (document.visibilityState === "visible") void run();
     };
     document.addEventListener("visibilitychange", onVis);
     return () => {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, []);
+  }, [pingPresence]);
+
+  // Debounced presence update when current song, nickname, or share toggle changes
+  useEffect(() => {
+    if (!hydrated) return;
+    const timer = setTimeout(() => {
+      void pingPresence();
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [hydrated, current?.id, loungeName, shareListening, jamState.active, jamState.code, pingPresence]);
+
+  // Live Lounge SSE when panel is open
+  useEffect(() => {
+    if (!loungeOpen) return;
+    const visitorId = loungeVisitorId || getOrCreateStorageId("tarang.presence.v1");
+    let es: EventSource | null = null;
+    let closed = false;
+
+    const connect = () => {
+      if (closed) return;
+      es = new EventSource(`/api/lounge/events?clientId=${encodeURIComponent(visitorId)}`);
+      es.addEventListener("state", (event) => {
+        try {
+          const data = JSON.parse((event as MessageEvent).data) as {
+            activeVisitors: number;
+            listeners: LoungeListener[];
+            messages: LoungeMessage[];
+          };
+          if (typeof data.activeVisitors === "number") {
+            setPresenceText(`${Math.max(1, data.activeVisitors)} online`);
+            setPresenceState("live");
+          }
+          if (Array.isArray(data.listeners)) setLoungeListeners(data.listeners);
+          if (Array.isArray(data.messages)) setLoungeMessages(data.messages);
+        } catch {}
+      });
+      es.addEventListener("listeners", (event) => {
+        try {
+          const data = JSON.parse((event as MessageEvent).data) as {
+            activeVisitors: number;
+            listeners: LoungeListener[];
+          };
+          if (typeof data.activeVisitors === "number") {
+            setPresenceText(`${Math.max(1, data.activeVisitors)} online`);
+          }
+          if (Array.isArray(data.listeners)) setLoungeListeners(data.listeners);
+        } catch {}
+      });
+      es.addEventListener("message", (event) => {
+        try {
+          const msg = JSON.parse((event as MessageEvent).data) as LoungeMessage;
+          setLoungeMessages((prev) => {
+            if (prev.some((m) => m.id === msg.id)) return prev;
+            const next = [...prev, msg];
+            return next.length > 80 ? next.slice(-80) : next;
+          });
+        } catch {}
+      });
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (es) es.close();
+    };
+  }, [loungeOpen, loungeVisitorId]);
+
+  const sendLoungeMessage = useCallback(
+    async (text: string, includeCurrentTrack = false): Promise<boolean> => {
+      const visitorId = loungeVisitorId || getOrCreateStorageId("tarang.presence.v1");
+      const trimmed = text.trim();
+      const attached = includeCurrentTrack && current
+        ? {
+            id: current.id,
+            title: current.title,
+            artist: current.artist,
+            duration: current.duration,
+            thumbnail: current.thumbnail,
+          }
+        : null;
+      if (!trimmed && !attached) return false;
+      try {
+        const res = await apiPost<{ ok: boolean; message: LoungeMessage }>("/api/lounge/chat", {
+          id: visitorId,
+          ...(loungeName ? { name: loungeName } : {}),
+          text: trimmed,
+          track: attached,
+        });
+        if (res?.message) {
+          setLoungeMessages((prev) => {
+            if (prev.some((m) => m.id === res.message.id)) return prev;
+            const next = [...prev, res.message];
+            return next.length > 80 ? next.slice(-80) : next;
+          });
+        }
+        return true;
+      } catch (err) {
+        toast((err as Error)?.message || "Failed to send message", "err");
+        return false;
+      }
+    },
+    [loungeVisitorId, loungeName, current, toast],
+  );
 
   const registerList = useCallback((key: string, tracks: Track[]) => {
     const seen = new Set<string>();
@@ -2617,6 +2801,16 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       leaveJam: () => leaveJamLocal(true),
       syncJamAudioGesture,
       copyText,
+      loungeOpen,
+      setLoungeOpen,
+      loungeVisitorId,
+      loungeName,
+      setLoungeName,
+      shareListening,
+      setShareListening,
+      loungeListeners,
+      loungeMessages,
+      sendLoungeMessage,
     }),
     [
       store,
@@ -2693,6 +2887,15 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       leaveJamLocal,
       syncJamAudioGesture,
       copyText,
+      loungeOpen,
+      loungeVisitorId,
+      loungeName,
+      setLoungeName,
+      shareListening,
+      setShareListening,
+      loungeListeners,
+      loungeMessages,
+      sendLoungeMessage,
     ],
   );
 

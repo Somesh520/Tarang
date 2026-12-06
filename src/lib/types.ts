@@ -106,3 +106,20 @@ export type ViewName =
   | "author"
   | "feedback"
   | "support";
+
+export interface LoungeListener {
+  id: string;
+  name: string;
+  track: Track | null;
+  jamCode: string | null;
+  lastSeen: number;
+}
+
+export interface LoungeMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  text: string;
+  track: Track | null;
+  createdAt: number;
+}
