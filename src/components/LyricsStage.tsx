@@ -259,36 +259,45 @@ export function LyricsStage() {
             ) : lyricsData.synced && lyricsLines.length ? (
               <>
                 {lyricsData.hint && <p className="ly-hint">{lyricsData.hint}</p>}
-                {lyricsLines.map((line, i) => (
-                  <button
-                    key={`${i}-${line.t}`}
-                    className={`ly-line${i === activeLyricIndex ? " active" : ""}${i < activeLyricIndex ? " past" : ""}`}
-                    data-ly={i}
-                    onClick={() => seekToTime(line.t)}
-                  >
-                    {(lyricsTimings[i] || []).map((word, wi) => (
-                      <span
-                        key={wi}
-                        className={`ly-w${
-                          i === activeLyricIndex && wi < activeWordIndex
-                            ? " on"
-                            : i === activeLyricIndex && wi === activeWordIndex
-                              ? " now"
-                              : ""
-                        }`}
-                      >
-                        {word.text}
-                      </span>
-                    ))}
-                  </button>
-                ))}
+                {lyricsLines.map((line, i) => {
+                  const dist = activeLyricIndex >= 0 ? Math.min(4, Math.abs(i - activeLyricIndex)) : 1;
+                  return (
+                    <button
+                      key={`${i}-${line.t}`}
+                      className={`ly-line${i === activeLyricIndex ? " active" : ""}${i < activeLyricIndex ? " past" : ""}`}
+                      data-ly={i}
+                      data-dist={dist}
+                      style={{ "--dist": dist } as React.CSSProperties}
+                      onClick={() => seekToTime(line.t)}
+                    >
+                      {(lyricsTimings[i] || []).map((word, wi) => (
+                        <span
+                          key={wi}
+                          className={`ly-w${
+                            i === activeLyricIndex && wi < activeWordIndex
+                              ? " on"
+                              : i === activeLyricIndex && wi === activeWordIndex
+                                ? " now"
+                                : ""
+                          }`}
+                        >
+                          {word.text}
+                        </span>
+                      ))}
+                    </button>
+                  );
+                })}
                 <p className="ly-note">source · {lyricsData.source || "LRCLIB"} · tap a line to jump</p>
               </>
             ) : (
               <>
                 {lyricsData.hint && <p className="ly-hint">{lyricsData.hint}</p>}
                 {plainLines.map((line, i) => (
-                  <p key={i} className="ly-line plain">
+                  <p
+                    key={i}
+                    className="ly-line plain"
+                    style={{ "--li": Math.min(i, 20) } as React.CSSProperties}
+                  >
                     {line}
                   </p>
                 ))}
