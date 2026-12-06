@@ -36,6 +36,7 @@ export function LiveLounge() {
   const [sending, setSending] = useState(false);
   const [editingName, setEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(loungeName);
+  const [vpStyle, setVpStyle] = useState<{ top: number; height: number } | null>(null);
 
   const feedRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -46,7 +47,28 @@ export function LiveLounge() {
       if (e.key === "Escape") setLoungeOpen(false);
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+
+    const vv = window.visualViewport;
+    const syncViewport = () => {
+      if (!vv) return;
+      setVpStyle({ top: vv.offsetTop, height: vv.height });
+      const el = feedRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    };
+    if (vv) {
+      syncViewport();
+      vv.addEventListener("resize", syncViewport);
+      vv.addEventListener("scroll", syncViewport);
+    }
+
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (vv) {
+        vv.removeEventListener("resize", syncViewport);
+        vv.removeEventListener("scroll", syncViewport);
+      }
+      setVpStyle(null);
+    };
   }, [loungeOpen, setLoungeOpen]);
 
   useEffect(() => {
@@ -84,6 +106,7 @@ export function LiveLounge() {
   return (
     <div
       className="lounge-backdrop"
+      style={vpStyle ? { top: vpStyle.top, height: vpStyle.height, bottom: "auto" } : undefined}
       role="dialog"
       aria-modal="true"
       aria-label="Live Lounge"

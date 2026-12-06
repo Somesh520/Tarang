@@ -242,6 +242,7 @@ interface TarangContextValue {
   setShareListening: (share: boolean) => void;
   loungeListeners: LoungeListener[];
   loungeMessages: LoungeMessage[];
+  loungeUnread: number;
   sendLoungeMessage: (text: string, includeCurrentTrack?: boolean) => Promise<boolean>;
 }
 
@@ -287,12 +288,21 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const [regionName, setRegionName] = useState("");
   const [installVisible, setInstallVisible] = useState(true);
 
-  const [loungeOpen, setLoungeOpen] = useState(false);
+  const [loungeOpen, setLoungeOpenState] = useState(false);
+  const loungeOpenRef = useRef(false);
   const [loungeVisitorId, setLoungeVisitorId] = useState("");
   const [loungeName, setLoungeNameState] = useState("");
   const [shareListening, setShareListeningState] = useState(true);
   const [loungeListeners, setLoungeListeners] = useState<LoungeListener[]>([]);
   const [loungeMessages, setLoungeMessages] = useState<LoungeMessage[]>([]);
+  const [loungeUnread, setLoungeUnread] = useState(0);
+  const seenLoungeIdsRef = useRef<Set<string>>(new Set());
+
+  const setLoungeOpen = useCallback((open: boolean) => {
+    loungeOpenRef.current = open;
+    setLoungeOpenState(open);
+    if (open) setLoungeUnread(0);
+  }, []);
 
   const [current, setCurrent] = useState<Track | null>(null);
   const [audioQuality, setAudioQuality] = useState<AudioQualityInfo | null>(null);
@@ -637,12 +647,12 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     return () => clearTimeout(timer);
   }, [hydrated, current?.id, loungeName, shareListening, jamState.active, jamState.code, pingPresence]);
 
-  // Live Lounge SSE when panel is open
+  // Live Lounge SSE (keeps listeners, chat, and unread notification badge live)
   useEffect(() => {
-    if (!loungeOpen) return;
     const visitorId = loungeVisitorId || getOrCreateStorageId("tarang.presence.v1");
     let es: EventSource | null = null;
     let closed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = () => {
       if (closed) return;
@@ -659,7 +669,10 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
             setPresenceState("live");
           }
           if (Array.isArray(data.listeners)) setLoungeListeners(data.listeners);
-          if (Array.isArray(data.messages)) setLoungeMessages(data.messages);
+          if (Array.isArray(data.messages)) {
+            for (const m of data.messages) seenLoungeIdsRef.current.add(m.id);
+            setLoungeMessages(data.messages);
+          }
         } catch {}
       });
       es.addEventListener("listeners", (event) => {
@@ -677,21 +690,41 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       es.addEventListener("message", (event) => {
         try {
           const msg = JSON.parse((event as MessageEvent).data) as LoungeMessage;
+          if (seenLoungeIdsRef.current.has(msg.id)) return;
+          seenLoungeIdsRef.current.add(msg.id);
           setLoungeMessages((prev) => {
             if (prev.some((m) => m.id === msg.id)) return prev;
             const next = [...prev, msg];
             return next.length > 80 ? next.slice(-80) : next;
           });
+          if (!loungeOpenRef.current && msg.senderId !== visitorId) {
+            setLoungeUnread((c) => c + 1);
+            const preview = msg.text || (msg.track ? `Dropped "${msg.track.title}"` : "New message");
+            toast(`${msg.senderName}: ${preview}`);
+          }
         } catch {}
       });
+      es.onerror = () => {
+        if (es) {
+          es.close();
+          es = null;
+        }
+        if (!closed && !reconnectTimer) {
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connect();
+          }, 5000);
+        }
+      };
     };
 
     connect();
     return () => {
       closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       if (es) es.close();
     };
-  }, [loungeOpen, loungeVisitorId]);
+  }, [loungeVisitorId, toast]);
 
   const sendLoungeMessage = useCallback(
     async (text: string, includeCurrentTrack = false): Promise<boolean> => {
@@ -2810,6 +2843,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       setShareListening,
       loungeListeners,
       loungeMessages,
+      loungeUnread,
       sendLoungeMessage,
     }),
     [
@@ -2895,6 +2929,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       setShareListening,
       loungeListeners,
       loungeMessages,
+      loungeUnread,
       sendLoungeMessage,
     ],
   );

@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { useTarang } from "@/context/TarangContext";
-import { CloseIcon, InstallIcon, JamIcon, MenuIcon, SearchIcon } from "./Icons";
+import { ChatIcon, CloseIcon, InstallIcon, JamIcon, MenuIcon, SearchIcon } from "./Icons";
 
 export function Topbar() {
   const {
@@ -18,6 +18,7 @@ export function Topbar() {
     presenceState,
     loungeOpen,
     setLoungeOpen,
+    loungeUnread,
     regionCode,
     regionName,
     jamState,
@@ -121,16 +122,24 @@ export function Topbar() {
         )}
         <button
           id="presencePill"
-          className={`presence-status${loungeOpen ? " active" : ""}`}
+          className={`presence-status${loungeOpen ? " active" : ""}${loungeUnread > 0 ? " has-unread" : ""}`}
           type="button"
           aria-live="polite"
           aria-expanded={loungeOpen}
           data-state={presenceState}
-          title="Open Live Lounge — see who's listening & chat"
+          title={loungeUnread > 0 ? `${loungeUnread} unread message${loungeUnread > 1 ? "s" : ""} in Live Lounge` : "Open Live Lounge — see who's listening & chat"}
           onClick={() => setLoungeOpen(!loungeOpen)}
         >
           <span className="presence-dot" aria-hidden="true" />
           <span id="presenceCount">{presenceText}</span>
+          <span className="presence-chat-wrap" aria-hidden="true">
+            <ChatIcon />
+            {loungeUnread > 0 && (
+              <span className="presence-unread" aria-label={`${loungeUnread} unread`}>
+                {loungeUnread > 9 ? "9+" : loungeUnread}
+              </span>
+            )}
+          </span>
         </button>
 
         <button
