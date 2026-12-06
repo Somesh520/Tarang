@@ -11,6 +11,7 @@ import { MobileTabBar } from "@/components/MobileTabBar";
 import { LyricsStage } from "@/components/LyricsStage";
 import { ModalsAndOverlays } from "@/components/ModalsAndOverlays";
 import { LiveLounge } from "@/components/LiveLounge";
+import { FeatureTour } from "@/components/FeatureTour";
 
 function TarangShell() {
   const { mainRef, setScrolled, closePopover, setSidebarOpen, sidebarCollapsed } = useTarang();
@@ -49,6 +50,7 @@ function TarangShell() {
 
       <LyricsStage />
       <LiveLounge />
+      <FeatureTour />
       <ModalsAndOverlays />
     </>
   );

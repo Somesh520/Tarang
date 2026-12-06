@@ -120,6 +120,7 @@ export function Topbar() {
           </span>
         )}
         <button
+          id="presencePill"
           className={`presence-status${loungeOpen ? " active" : ""}`}
           type="button"
           aria-live="polite"
