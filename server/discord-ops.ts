@@ -255,7 +255,8 @@ async function handleCommand(channelId: string, rawContent: string): Promise<voi
       [
         "**Tarang Tablet Ops Commands:**",
         "• `!status` / `!check` — Full PM2, local health, tunnel & Wi-Fi diagnostics",
-        "• `!wifi` — Check tablet Wi-Fi IP, SSID/signal (if Termux API), DNS & internet ping",
+        "• `!wifi` — Check tablet Wi-Fi IP, DNS & internet ping",
+        "• `!wifi reset` — Toggle Wi-Fi OFF/ON via root (`su -c svc wifi`) and reconnect",
         "• `!restart` — Restart `" + PM2_APP + "` via PM2 and verify health",
         "• `!resurrect` — Run `pm2 resurrect` to restore saved PM2 processes",
         "• `!logs [N]` — Show last `N` (default 25) PM2 log lines",
@@ -266,6 +267,23 @@ async function handleCommand(channelId: string, rawContent: string): Promise<voi
   }
 
   if (cmd === "wifi" || cmd === "net") {
+    const sub = (rest[0] || "").toLowerCase();
+    if (sub === "reset" || sub === "fix" || sub === "restart" || sub === "toggle") {
+      await sendDiscordMessage(channelId, "⏳ Toggling tablet Wi-Fi OFF → ON via root (`svc wifi`)…");
+      const res = await runCmd("su", ["-c", "svc wifi disable && sleep 2 && svc wifi enable"], 15_000);
+      await new Promise((r) => setTimeout(r, 6000));
+      const ips = getNetworkIps();
+      const pub = await probeUrl(PUBLIC_HEALTH_URL);
+      await sendDiscordMessage(
+        channelId,
+        [
+          res.ok ? "✅ Root Wi-Fi toggle executed." : `⚠️ Root Wi-Fi toggle error: \`${res.out.slice(0, 200)}\``,
+          `• Interfaces: \`${ips.join(", ") || "none"}\``,
+          `• Public Health: ${pub.ok ? `✅ ${pub.status} (${pub.ms}ms)` : `❌ ${pub.status}`}`,
+        ].join("\n"),
+      );
+      return;
+    }
     const ips = getNetworkIps();
     const dnsOk = await dns
       .lookup("tarang.somesh.tech")
@@ -365,6 +383,48 @@ let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let seq: number | null = null;
 let backoffMs = 5_000;
 let hadDisconnect = false;
+let lastChannelId = OPS_CHANNEL_ID;
+let downLocalStreak = 0;
+let downWifiStreak = 0;
+
+async function runAutoWatchdog(): Promise<void> {
+  const ips = getNetworkIps();
+  if (ips.length === 0) {
+    downWifiStreak++;
+    if (downWifiStreak === 2) {
+      console.warn("[discord-ops] Watchdog: Wi-Fi down for 2m, toggling via root…");
+      await runCmd("su", ["-c", "svc wifi disable && sleep 2 && svc wifi enable"], 15_000);
+      downWifiStreak = 0;
+    }
+  } else {
+    downWifiStreak = 0;
+  }
+
+  const localHealth = await probeUrl(LOCAL_HEALTH_URL);
+  if (!localHealth.ok) {
+    downLocalStreak++;
+    if (downLocalStreak === 2) {
+      console.warn(`[discord-ops] Watchdog: ${PM2_APP} unhealthy, restarting via PM2…`);
+      await runCmd("pm2", ["restart", PM2_APP], 25_000);
+      downLocalStreak = 0;
+      const notifyCh = OPS_CHANNEL_ID || lastChannelId;
+      if (notifyCh) {
+        await new Promise((r) => setTimeout(r, 2500));
+        const recheck = await probeUrl(LOCAL_HEALTH_URL);
+        await sendDiscordMessage(
+          notifyCh,
+          `🛠️ **Auto-Watchdog:** \`${PM2_APP}\` was down, ran \`pm2 restart ${PM2_APP}\` → ${recheck.ok ? `✅ Healthy (${recheck.status})` : `❌ Still down (${recheck.status})`}`,
+        );
+      }
+    }
+  } else {
+    downLocalStreak = 0;
+  }
+}
+
+setInterval(() => {
+  void runAutoWatchdog();
+}, 60_000);
 
 function connectGateway() {
   if (heartbeatTimer) {
@@ -418,10 +478,11 @@ function connectGateway() {
     if (payload.op === 0 && payload.t === "READY") {
       backoffMs = 5_000;
       console.log("[discord-ops] Bot READY and listening for commands.");
-      if (hadDisconnect && OPS_CHANNEL_ID) {
+      if (hadDisconnect && (OPS_CHANNEL_ID || lastChannelId)) {
         hadDisconnect = false;
+        const notifyCh = OPS_CHANNEL_ID || lastChannelId;
         void buildDiagnostics().then((report) =>
-          sendDiscordMessage(OPS_CHANNEL_ID, `🟢 **Tablet Wi-Fi / Discord reconnected!**\n\n${report}`),
+          sendDiscordMessage(notifyCh, `🟢 **Tablet Wi-Fi / Discord reconnected!**\n\n${report}`),
         );
       }
       return;
@@ -441,6 +502,7 @@ function connectGateway() {
       if (!isAllowed) return;
       if (OPS_CHANNEL_ID && channelId !== OPS_CHANNEL_ID) return;
       if (typeof msg.content === "string" && msg.content.trim().startsWith("!")) {
+        lastChannelId = channelId;
         void handleCommand(channelId, msg.content);
       }
     }
