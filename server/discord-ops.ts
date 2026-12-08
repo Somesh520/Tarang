@@ -16,6 +16,7 @@
  */
 
 import { execFile } from "node:child_process";
+import dns from "node:dns/promises";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -254,11 +255,44 @@ async function handleCommand(channelId: string, rawContent: string): Promise<voi
       [
         "**Tarang Tablet Ops Commands:**",
         "• `!status` / `!check` — Full PM2, local health, tunnel & Wi-Fi diagnostics",
+        "• `!wifi` — Check tablet Wi-Fi IP, SSID/signal (if Termux API), DNS & internet ping",
         "• `!restart` — Restart `" + PM2_APP + "` via PM2 and verify health",
         "• `!resurrect` — Run `pm2 resurrect` to restore saved PM2 processes",
         "• `!logs [N]` — Show last `N` (default 25) PM2 log lines",
         "• `!tunnel` — Restart `cloudflared` PM2 service (if managed by PM2)",
       ].join("\n"),
+    );
+    return;
+  }
+
+  if (cmd === "wifi" || cmd === "net") {
+    const ips = getNetworkIps();
+    const dnsOk = await dns
+      .lookup("tarang.somesh.tech")
+      .then((r) => `✅ ${r.address}`)
+      .catch(() => "❌ DNS failed");
+    const pub = await probeUrl(PUBLIC_HEALTH_URL);
+    const termuxWifi = await runCmd("termux-wifi-connectioninfo", [], 4000);
+    let wifiExtra = "";
+    if (termuxWifi.ok && termuxWifi.out) {
+      try {
+        const w = JSON.parse(termuxWifi.out) as { ssid?: string; rssi?: number; link_speed_mbps?: number };
+        if (w.ssid) {
+          wifiExtra = `• SSID: \`${w.ssid}\` | Signal: \`${w.rssi ?? "?"} dBm\` | Speed: \`${w.link_speed_mbps ?? "?"} Mbps\``;
+        }
+      } catch {}
+    }
+    await sendDiscordMessage(
+      channelId,
+      [
+        "**Tablet Wi-Fi & Network Check:**",
+        `• Interfaces: \`${ips.join(", ") || "none (Wi-Fi down)"}\``,
+        wifiExtra,
+        `• DNS (\`tarang.somesh.tech\`): ${dnsOk}`,
+        `• Public Health: ${pub.ok ? `✅ ${pub.status} (${pub.ms}ms)` : `❌ ${pub.status}`} `,
+      ]
+        .filter(Boolean)
+        .join("\n"),
     );
     return;
   }
