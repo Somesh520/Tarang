@@ -395,10 +395,17 @@ let downWifiStreak = 0;
 
 async function runAutoWatchdog(): Promise<void> {
   const ips = getNetworkIps();
-  if (ips.length === 0) {
+  const netOk =
+    ips.length > 0 &&
+    (await dns
+      .lookup("discord.com")
+      .then(() => true)
+      .catch(() => false));
+
+  if (!netOk) {
     downWifiStreak++;
-    if (downWifiStreak === 2) {
-      console.warn("[discord-ops] Watchdog: Wi-Fi down for 2m, toggling via svc wifi…");
+    if (downWifiStreak >= 2) {
+      console.warn("[discord-ops] Watchdog: Wi-Fi/internet down for 2m, toggling via svc wifi…");
       await toggleTabletWifi();
       downWifiStreak = 0;
     }
