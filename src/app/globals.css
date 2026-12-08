@@ -1665,3 +1665,64 @@ body.stage-open{overflow:hidden}
 @keyframes tourFade{from{opacity:0}to{opacity:1}}
 @keyframes tourPop{from{opacity:0;transform:translateY(6px) scale(.97)}to{opacity:1;transform:none}}
 @keyframes tourBounce{0%,100%{transform:translateY(0)}50%{transform:translateY(-4px)}}
+
+/* ================= queue drawer ================= */
+.queue-drawer .lounge-title-wrap svg{width:19px;height:19px;color:var(--accent)}
+.queue-now{
+  padding:12px 16px;border-bottom:1px solid var(--line);
+  background:rgba(255,255,255,.02);display:flex;flex-direction:column;gap:8px;
+}
+.queue-sec-label{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);
+}
+.queue-now-card{
+  display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:12px;
+  background:rgba(217,255,75,.07);border:1px solid rgba(217,255,75,.28);
+}
+.queue-art-wrap{position:relative;flex:none;width:40px;height:40px}
+.queue-art{width:40px;height:40px;border-radius:8px;object-fit:cover;flex:none;border:1px solid var(--line)}
+.queue-art.placeholder{display:grid;place-items:center;background:rgba(255,255,255,.06);color:var(--muted)}
+.queue-art.placeholder svg{width:17px;height:17px}
+.queue-art-play{
+  position:absolute;inset:0;border-radius:8px;display:grid;place-items:center;
+  background:rgba(0,0,0,.55);color:var(--accent);opacity:0;transition:opacity .15s;
+}
+.queue-art-play svg{width:14px;height:14px}
+.queue-row:hover .queue-art-play{opacity:1}
+.queue-meta{min-width:0;flex:1;display:flex;flex-direction:column;gap:1px;text-align:left}
+.queue-meta strong{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.queue-meta span{font-size:11.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.queue-dur{font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;flex:none}
+.queue-toolbar{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:10px 16px;border-bottom:1px solid var(--line);
+}
+.queue-toolbar-actions{display:flex;align-items:center;gap:6px}
+.queue-mini-btn{
+  padding:5px 10px;border-radius:999px;font-size:11.5px;font-weight:600;
+  color:var(--text);background:rgba(255,255,255,.05);border:1px solid var(--line);
+  transition:background .15s,border-color .15s,color .15s;
+}
+.queue-mini-btn:hover{background:rgba(255,255,255,.1);border-color:var(--line-2)}
+.queue-mini-btn:disabled{opacity:.5;cursor:not-allowed}
+.queue-mini-btn.danger:hover{color:#fca5a5;border-color:rgba(239,68,68,.45);background:rgba(239,68,68,.12)}
+.queue-list{
+  flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;
+  padding:10px 12px 20px;display:flex;flex-direction:column;gap:4px;
+}
+.queue-row{
+  display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:11px;
+  transition:background .15s;
+}
+.queue-row:hover{background:rgba(255,255,255,.05)}
+.queue-row-main{display:flex;align-items:center;gap:10px;min-width:0;flex:1;text-align:left}
+.queue-row-actions{display:flex;align-items:center;gap:2px;flex:none}
+.queue-act-btn{
+  width:26px;height:26px;border-radius:7px;display:grid;place-items:center;
+  font-size:12px;color:var(--muted);transition:background .15s,color .15s;
+}
+.queue-act-btn svg{width:13px;height:13px}
+.queue-act-btn:hover:not(:disabled){background:rgba(255,255,255,.09);color:var(--text)}
+.queue-act-btn:disabled{opacity:.25;cursor:not-allowed}
+.queue-act-btn.danger:hover{color:#fca5a5;background:rgba(239,68,68,.14)}

@@ -7,6 +7,7 @@ import {
   DownloadIcon,
   HeartIcon,
   JournalIcon,
+  ListIcon,
   MicIcon,
   MusicNoteIcon,
   NextIcon,
@@ -32,6 +33,8 @@ export function PlayerBar() {
     bufferedPct,
     activeDownloads,
     openLyrics,
+    queueOpen,
+    setQueueOpen,
     toggleLike,
     openAddToPlaylistModal,
     downloadTrack,
@@ -212,6 +215,16 @@ export function PlayerBar() {
           style={{ "--pct": `${volPct}%` } as React.CSSProperties}
           onChange={(e) => setVolume(Number(e.target.value) / 100)}
         />
+        <button
+          className={`icon-btn${queueOpen ? " active" : ""}`}
+          id="queueBtn"
+          title="Upcoming queue"
+          aria-label="Upcoming queue"
+          aria-expanded={queueOpen}
+          onClick={() => setQueueOpen(!queueOpen)}
+        >
+          <ListIcon />
+        </button>
         <button
           className="icon-btn"
           id="lyricsBtn"

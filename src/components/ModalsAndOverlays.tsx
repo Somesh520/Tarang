@@ -6,6 +6,8 @@ import {
   BlockIcon,
   DownloadIcon,
   HeartIcon,
+  ListIcon,
+  PlayIcon,
   PlaylistAddIcon,
   PlusIcon,
   RadioIcon,
@@ -22,6 +24,7 @@ export function ModalsAndOverlays() {
     downloadTrack,
     removeDownload,
     startRadio,
+    addToQueue,
     addTrackToPlaylist,
     removeTrackFromPlaylist,
     dislikeTrack,
@@ -113,6 +116,26 @@ export function ModalsAndOverlays() {
             >
               {pDl ? <TrashIcon /> : <DownloadIcon />}
               {pDl ? "Remove from downloads" : "Download for offline play"}
+            </button>
+            <button
+              className="pop-item"
+              onClick={() => {
+                addToQueue(pTrack, true);
+                closePopover();
+              }}
+            >
+              <PlayIcon />
+              Play next
+            </button>
+            <button
+              className="pop-item"
+              onClick={() => {
+                addToQueue(pTrack, false);
+                closePopover();
+              }}
+            >
+              <ListIcon />
+              Add to queue
             </button>
             <button className="pop-item" onClick={() => void startRadio(pTrack)}>
               <RadioIcon />

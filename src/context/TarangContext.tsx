@@ -244,6 +244,17 @@ interface TarangContextValue {
   loungeMessages: LoungeMessage[];
   loungeUnread: number;
   sendLoungeMessage: (text: string, includeCurrentTrack?: boolean) => Promise<boolean>;
+
+  // Upcoming Queue
+  queueOpen: boolean;
+  setQueueOpen: (open: boolean) => void;
+  upcomingTracks: Track[];
+  addToQueue: (track: Track, playNext?: boolean) => void;
+  removeFromQueue: (index: number) => void;
+  moveInQueue: (fromIndex: number, toIndex: number) => void;
+  clearQueue: () => void;
+  playQueuedTrack: (index: number) => void;
+  refreshRecommendations: () => Promise<void>;
 }
 
 const TarangContext = createContext<TarangContextValue | null>(null);
@@ -297,6 +308,9 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const [loungeMessages, setLoungeMessages] = useState<LoungeMessage[]>([]);
   const [loungeUnread, setLoungeUnread] = useState(0);
   const seenLoungeIdsRef = useRef<Set<string>>(new Set());
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [upcomingTracks, setUpcomingTracks] = useState<Track[]>([]);
+  const userQueueRef = useRef<Track[]>([]);
 
   const setLoungeOpen = useCallback((open: boolean) => {
     loungeOpenRef.current = open;
@@ -1045,25 +1059,55 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
 
   const rankRecommendations = useCallback((candidates: Track[], seed: Track) => {
     const s = storeRef.current;
-    const seen = new Set<string>();
+    const seenIds = new Set<string>();
+    const accepted: Track[] = [];
     const recentJournal = s.journal.slice(0, 45);
     const playedTracks = [seed, ...recentJournal];
-    const unique = candidates.filter((track) => {
+    for (const track of candidates) {
       if (
         !track?.id ||
         track.id === seed.id ||
-        seen.has(track.id) ||
+        seenIds.has(track.id) ||
         playedTracks.some((played) => sameRecommendedSong(track, played)) ||
+        accepted.some((prev) => sameRecommendedSong(track, prev)) ||
         AVOIDED_RECOMMENDATION_VARIANTS.test(track.title || "")
       ) {
-        return false;
+        continue;
       }
-      seen.add(track.id);
-      return true;
-    });
-    if (!unique.length) return [];
+      seenIds.add(track.id);
+      accepted.push(track);
+    }
+    if (!accepted.length) return [];
     const playedIds = recentJournal.map((e) => e.id);
-    return taste.rank(unique, { excludeIds: playedIds, seed, limit: 35 });
+    const ranked = taste.rank(accepted, { excludeIds: playedIds, seed, limit: 35 });
+
+    // Interleave by primary artist so consecutive tracks never spam one artist
+    const pool = [...ranked];
+    const diversified: Track[] = [];
+    const artistCounts = new Map<string, number>();
+    let lastArtist = (splitArtistNames(seed.artist)[0] || "").toLowerCase();
+
+    while (pool.length > 0 && diversified.length < 30) {
+      let pickIdx = pool.findIndex((t) => {
+        const a = (splitArtistNames(t.artist)[0] || "").toLowerCase();
+        return a !== lastArtist && (artistCounts.get(a) || 0) < 3;
+      });
+      if (pickIdx === -1) {
+        pickIdx = pool.findIndex((t) => {
+          const a = (splitArtistNames(t.artist)[0] || "").toLowerCase();
+          return a !== lastArtist;
+        });
+      }
+      if (pickIdx === -1) pickIdx = 0;
+      const [picked] = pool.splice(pickIdx, 1);
+      diversified.push(picked);
+      const a = (splitArtistNames(picked.artist)[0] || "").toLowerCase();
+      if (a) {
+        lastArtist = a;
+        artistCounts.set(a, (artistCounts.get(a) || 0) + 1);
+      }
+    }
+    return diversified;
   }, []);
 
   const fetchRecommendations = useCallback(
@@ -1134,6 +1178,22 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     },
     [fetchRecommendations],
   );
+
+  const syncUpcomingQueue = useCallback(() => {
+    const list = activeListRef.current;
+    const listRest =
+      list && list.tracks.length > 0 && list.index + 1 < list.tracks.length
+        ? list.tracks.slice(list.index + 1)
+        : [];
+    const merged: Track[] = [];
+    const seen = new Set<string>();
+    for (const t of [...userQueueRef.current, ...listRest, ...queueRef.current]) {
+      if (!t?.id || seen.has(t.id) || t.id === currentRef.current?.id) continue;
+      seen.add(t.id);
+      merged.push(t);
+    }
+    setUpcomingTracks(merged);
+  }, []);
 
   const startAudioKeepalive = useCallback(() => {
     try {
@@ -1321,8 +1381,10 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
             track ?? memoryTracks().find((t) => t?.id && t.id !== seed.id) ?? null;
           if (token === recTokenRef.current && currentRef.current?.id === seed.id && fallback) {
             prewarmTrackOnServer(fallback);
+            syncUpcomingQueue();
             return fallback;
           }
+          syncUpcomingQueue();
           return null;
         })
         .catch(() => {
@@ -1330,10 +1392,11 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           if (token === recTokenRef.current && currentRef.current?.id === seed.id && fallback) {
             prewarmTrackOnServer(fallback);
           }
+          syncUpcomingQueue();
           return fallback;
         });
     },
-    [findNextRecommendation, memoryTracks, prewarmTrackOnServer],
+    [findNextRecommendation, memoryTracks, prewarmTrackOnServer, syncUpcomingQueue],
   );
 
   const finalizeSession = useCallback(() => {
@@ -1401,6 +1464,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       currentRef.current = cleanTrack;
       upcomingTrackRef.current = null;
       setCurrent(cleanTrack);
+      syncUpcomingQueue();
       setAudioQuality(null);
       setLoadingTrack(true);
       const initPos = !jamOpts?.fromJam && resumePos && resumePos > 1 ? resumePos : 0;
@@ -1629,6 +1693,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       rememberRecent,
       startAudioKeepalive,
       syncJamSnapshot,
+      syncUpcomingQueue,
       toast,
       unlockStandbyOnce,
     ],
@@ -1647,6 +1712,14 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       }
 
       beginTransitionBridge();
+
+      // Explicit user-queued tracks ("Play next" / "Add to queue") always take priority
+      if (userQueueRef.current.length > 0) {
+        const nextQueued = userQueueRef.current.shift()!;
+        syncUpcomingQueue();
+        await startTrack(nextQueued);
+        return;
+      }
 
       const activeList = activeListRef.current;
       if (activeList && activeList.tracks.length) {
@@ -1762,14 +1835,96 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       activeListRef.current = null;
       queueRef.current = [];
       await startTrack(seed);
+      syncUpcomingQueue();
       fetchRecommendations(seed)
         .then((recs) => {
-          if (currentRef.current?.id === seed.id) queueRef.current = recs;
+          if (currentRef.current?.id === seed.id) {
+            queueRef.current = recs;
+            syncUpcomingQueue();
+          }
         })
         .catch(() => {});
     },
-    [fetchRecommendations, startTrack, toast],
+    [fetchRecommendations, startTrack, syncUpcomingQueue, toast],
   );
+
+  const addToQueue = useCallback(
+    (track: Track, playNext = false) => {
+      if (!track?.id) return;
+      const clean = { ...track, thumbnail: upgradeThumbnail(track.thumbnail) };
+      userQueueRef.current = userQueueRef.current.filter((t) => t.id !== clean.id);
+      if (playNext) userQueueRef.current.unshift(clean);
+      else userQueueRef.current.push(clean);
+      syncUpcomingQueue();
+      toast(playNext ? `Playing next · ${clean.title}` : `Added to queue · ${clean.title}`, "ok");
+    },
+    [syncUpcomingQueue, toast],
+  );
+
+  const removeFromQueue = useCallback(
+    (index: number) => {
+      const target = upcomingTracks[index];
+      if (!target) return;
+      userQueueRef.current = userQueueRef.current.filter((t) => t.id !== target.id);
+      queueRef.current = queueRef.current.filter((t) => t.id !== target.id);
+      const list = activeListRef.current;
+      if (list && list.index + 1 < list.tracks.length) {
+        list.tracks = list.tracks.filter((t, i) => i <= list.index || t.id !== target.id);
+      }
+      syncUpcomingQueue();
+    },
+    [upcomingTracks, syncUpcomingQueue],
+  );
+
+  const moveInQueue = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return;
+      if (fromIndex >= upcomingTracks.length || toIndex >= upcomingTracks.length) return;
+      const next = [...upcomingTracks];
+      const [moved] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, moved);
+      activeListRef.current = null;
+      userQueueRef.current = next;
+      queueRef.current = [];
+      syncUpcomingQueue();
+    },
+    [upcomingTracks, syncUpcomingQueue],
+  );
+
+  const clearQueue = useCallback(() => {
+    userQueueRef.current = [];
+    queueRef.current = [];
+    if (activeListRef.current) {
+      activeListRef.current.tracks = activeListRef.current.tracks.slice(0, activeListRef.current.index + 1);
+    }
+    syncUpcomingQueue();
+    toast("Upcoming queue cleared");
+  }, [syncUpcomingQueue, toast]);
+
+  const playQueuedTrack = useCallback(
+    (index: number) => {
+      const picked = upcomingTracks[index];
+      if (!picked) return;
+      const rest = upcomingTracks.slice(index + 1);
+      activeListRef.current = null;
+      userQueueRef.current = rest;
+      queueRef.current = [];
+      void startTrack(picked);
+      syncUpcomingQueue();
+    },
+    [upcomingTracks, startTrack, syncUpcomingQueue],
+  );
+
+  const refreshRecommendations = useCallback(async () => {
+    const seed = currentRef.current;
+    if (!seed) return;
+    const recs = await fetchRecommendations(seed);
+    if (currentRef.current?.id === seed.id) {
+      queueRef.current = recs;
+      syncUpcomingQueue();
+      toast("Recommendations refreshed", "ok");
+    }
+  }, [fetchRecommendations, syncUpcomingQueue, toast]);
 
   const togglePlay = useCallback(() => {
     const audio = audioRef.current;
@@ -2854,6 +3009,15 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       loungeMessages,
       loungeUnread,
       sendLoungeMessage,
+      queueOpen,
+      setQueueOpen,
+      upcomingTracks,
+      addToQueue,
+      removeFromQueue,
+      moveInQueue,
+      clearQueue,
+      playQueuedTrack,
+      refreshRecommendations,
     }),
     [
       store,
@@ -2940,6 +3104,15 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       loungeMessages,
       loungeUnread,
       sendLoungeMessage,
+      queueOpen,
+      setQueueOpen,
+      upcomingTracks,
+      addToQueue,
+      removeFromQueue,
+      moveInQueue,
+      clearQueue,
+      playQueuedTrack,
+      refreshRecommendations,
     ],
   );
 
