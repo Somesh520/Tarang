@@ -42,7 +42,7 @@ export function Topbar() {
     const trimmed = val.trim();
     if (trimmed.length < 2) return;
     debounceRef.current = setTimeout(() => {
-      void runSearch(trimmed);
+      void runSearch(trimmed, false);
     }, 420);
   };
 

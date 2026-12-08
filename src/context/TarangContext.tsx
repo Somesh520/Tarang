@@ -141,7 +141,7 @@ interface TarangContextValue {
   setView: (name: ViewName, params?: { id?: string }) => void;
   searchQuery: string;
   setSearchQuery: (q: string) => void;
-  runSearch: (q: string) => void;
+  runSearch: (q: string, syncInput?: boolean) => void;
   searchResults: Track[];
   searchLoading: boolean;
   searchError: string | null;
@@ -2597,11 +2597,11 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const runSearch = useCallback(
-    async (raw: string) => {
+    async (raw: string, syncInput = true) => {
       const q = raw.trim();
       if (q.length < 2) return;
       searchQueryRef.current = q;
-      setSearchQuery(q);
+      if (syncInput) setSearchQuery(q);
       taste.recordSearch(q);
       setView("search");
       setSearchLoading(true);
