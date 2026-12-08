@@ -155,6 +155,12 @@ function getNetworkIps(): string[] {
   return ips;
 }
 
+async function toggleTabletWifi(): Promise<{ ok: boolean; out: string }> {
+  const direct = await runCmd("sh", ["-c", "svc wifi disable && sleep 2 && svc wifi enable"], 15_000);
+  if (direct.ok) return direct;
+  return runCmd("su", ["-c", "svc wifi disable && sleep 2 && svc wifi enable"], 15_000);
+}
+
 async function buildDiagnostics(): Promise<string> {
   const [pm2Res, localHealth, publicHealth] = await Promise.all([
     runCmd("pm2", ["jlist"]),
@@ -269,8 +275,8 @@ async function handleCommand(channelId: string, rawContent: string): Promise<voi
   if (cmd === "wifi" || cmd === "net") {
     const sub = (rest[0] || "").toLowerCase();
     if (sub === "reset" || sub === "fix" || sub === "restart" || sub === "toggle") {
-      await sendDiscordMessage(channelId, "⏳ Toggling tablet Wi-Fi OFF → ON via root (`svc wifi`)…");
-      const res = await runCmd("su", ["-c", "svc wifi disable && sleep 2 && svc wifi enable"], 15_000);
+      await sendDiscordMessage(channelId, "⏳ Toggling tablet Wi-Fi OFF → ON (`svc wifi`)…");
+      const res = await toggleTabletWifi();
       await new Promise((r) => setTimeout(r, 6000));
       const ips = getNetworkIps();
       const pub = await probeUrl(PUBLIC_HEALTH_URL);
@@ -392,8 +398,8 @@ async function runAutoWatchdog(): Promise<void> {
   if (ips.length === 0) {
     downWifiStreak++;
     if (downWifiStreak === 2) {
-      console.warn("[discord-ops] Watchdog: Wi-Fi down for 2m, toggling via root…");
-      await runCmd("su", ["-c", "svc wifi disable && sleep 2 && svc wifi enable"], 15_000);
+      console.warn("[discord-ops] Watchdog: Wi-Fi down for 2m, toggling via svc wifi…");
+      await toggleTabletWifi();
       downWifiStreak = 0;
     }
   } else {
