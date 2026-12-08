@@ -161,6 +161,7 @@ export function updatePresence(input: {
   jamCode?: unknown;
 }): number {
   const now = Date.now();
+  const prevCount = listeners.size;
   const prev = listeners.get(input.id);
   const nextName =
     input.name !== undefined
@@ -192,7 +193,20 @@ export function updatePresence(input: {
   });
 
   const count = activeVisitorCount(now);
-  if (changed && subscribers.size > 0) {
+  if ((changed || count !== prevCount) && subscribers.size > 0) {
+    broadcastEvent("listeners", {
+      activeVisitors: count,
+      listeners: getSerializedListeners(now),
+    });
+  }
+  return count;
+}
+
+export function leavePresence(id: string): number {
+  const removed = listeners.delete(id);
+  const now = Date.now();
+  const count = activeVisitorCount(now);
+  if (removed && subscribers.size > 0) {
     broadcastEvent("listeners", {
       activeVisitors: count,
       listeners: getSerializedListeners(now),

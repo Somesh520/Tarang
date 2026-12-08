@@ -9,7 +9,9 @@
     "start": "NODE_ENV=production node server/node.ts",
     "lint": "eslint .",
     "dev:node": "TARANG_NEXT_DEV=1 node --watch server/node.ts",
-    "start:node": "NODE_ENV=production node server/node.ts"
+    "start:node": "NODE_ENV=production node server/node.ts",
+    "graft:build": "tsc -p graft/tsconfig.json",
+    "graft:gateway": "npm run graft:build && gg ./graft"
   },
   "dependencies": {
     "next": "^16.4.6",

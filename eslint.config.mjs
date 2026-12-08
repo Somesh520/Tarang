@@ -10,6 +10,7 @@ const eslintConfig = [
       "cloudflare/**",
       "data/**",
       "public/**",
+      "graft/dist/**",
       "next-env.d.ts",
     ],
   },

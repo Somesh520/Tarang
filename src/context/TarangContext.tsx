@@ -631,10 +631,18 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     const onVis = () => {
       if (document.visibilityState === "visible") void run();
     };
+    const onPageHide = () => {
+      try {
+        const visitorId = getOrCreateStorageId("tarang.presence.v1");
+        navigator.sendBeacon?.("/api/presence/leave", JSON.stringify({ id: visitorId }));
+      } catch {}
+    };
     document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("pagehide", onPageHide);
     return () => {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("pagehide", onPageHide);
     };
   }, [pingPresence]);
 
@@ -649,7 +657,8 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
 
   // Live Lounge SSE (keeps listeners, chat, and unread notification badge live)
   useEffect(() => {
-    const visitorId = loungeVisitorId || getOrCreateStorageId("tarang.presence.v1");
+    if (!loungeVisitorId) return;
+    const visitorId = loungeVisitorId;
     let es: EventSource | null = null;
     let closed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;

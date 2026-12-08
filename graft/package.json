@@ -1,0 +1,14 @@
+{
+  "name": "@tarang/graft-receiver",
+  "version": "0.1.0",
+  "description": "Graftcode Receiver exposing Tarang search, lyrics, lounge, and jam methods without REST boilerplate",
+  "type": "module",
+  "main": "./dist/graft/src/TarangService.js",
+  "types": "./dist/graft/src/TarangService.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/graft/src/TarangService.d.ts",
+      "default": "./dist/graft/src/TarangService.js"
+    }
+  }
+}

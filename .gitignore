@@ -12,6 +12,9 @@ data/
 .claude/
 node_modules/
 .next/
+desktop/target/
+desktop/dist/
+graft/dist/
 next-env.d.ts
 *.tsbuildinfo
 .DS_Store

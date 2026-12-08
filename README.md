@@ -215,6 +215,22 @@ Tarang/
 
 ---
 
+## Graftcode Integration
+
+Tarang includes a **Graftcode Receiver** in [`graft/src/TarangService.ts`](graft/src/TarangService.ts) that exposes core music methods (`search`, `getLyrics`, `pingPresence`, `leavePresence`, `getLounge`, `sendChat`, `getJamRoom`) as plain public TypeScript methods — without hand-written REST controllers or HTTP clients.
+
+```bash
+# 1. Build the Graftcode Receiver module
+npm run graft:build
+
+# 2. Launch Graftcode Gateway (gg) to expose TarangService via Hypertube, Vision & MCP
+npm run graft:gateway
+```
+
+Once `gg` is running, any supported frontend or backend app (TypeScript, Python, Rust, .NET, Java) can install the generated `@graft/tarang-receiver` package from the Gateway registry and invoke Tarang methods as if they were local functions.
+
+---
+
 ## Author
 
 Built by **Somesh Tiwari** — [tarang.somesh.tech](https://tarang.somesh.tech)

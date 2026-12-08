@@ -81,6 +81,7 @@ import {
 import {
   activeVisitorCount,
   getLoungeSnapshot,
+  leavePresence,
   postLoungeMessage,
   subscribeLoungeEvents,
   updatePresence,
@@ -281,6 +282,26 @@ export async function handleRequest(req: Request): Promise<Response> {
         jamCode: body.jamCode,
       });
       return json({ activeVisitors, country, countryName });
+    }
+
+    if (path === "/api/presence/leave") {
+      if (req.method !== "POST") return fail("METHOD_NOT_ALLOWED", "Use POST.", 405);
+      let payload: unknown;
+      try {
+        payload = await req.json();
+      } catch {
+        return json({ ok: false });
+      }
+      if (
+        payload &&
+        typeof payload === "object" &&
+        "id" in payload &&
+        typeof payload.id === "string" &&
+        PRESENCE_ID.test(payload.id)
+      ) {
+        return json({ ok: true, activeVisitors: leavePresence(payload.id) });
+      }
+      return json({ ok: false });
     }
 
     if (path === "/api/lounge") {
