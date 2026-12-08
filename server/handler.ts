@@ -448,6 +448,13 @@ export async function handleRequest(req: Request): Promise<Response> {
           tracks = [...tracks, ...svFallback.filter((t) => !seen.has(t.id))].slice(0, limit);
         }
       }
+      tracks = tracks.filter((t, idx, arr) => {
+        if (!t?.id || (seed && t.id === seed.id)) return false;
+        const norm = t.title.toLowerCase().replace(/\([^)]*\)|\[[^\]]*\]/g, "").replace(/[^a-z0-9\s]/g, "").trim();
+        const seedNorm = seed?.title.toLowerCase().replace(/\([^)]*\)|\[[^\]]*\]/g, "").replace(/[^a-z0-9\s]/g, "").trim() || "";
+        if (seedNorm && norm === seedNorm) return false;
+        return arr.findIndex((x) => x.title.toLowerCase().replace(/\([^)]*\)|\[[^\]]*\]/g, "").replace(/[^a-z0-9\s]/g, "").trim() === norm) === idx;
+      });
       tracks.forEach((track) => rememberMeta(track));
       return json({ id, count: tracks.length, tracks });
     }

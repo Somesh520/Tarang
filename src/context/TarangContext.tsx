@@ -1060,21 +1060,39 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const rankRecommendations = useCallback((candidates: Track[], seed: Track) => {
     const s = storeRef.current;
     const seenIds = new Set<string>();
+    const seenTitles = new Set<string>();
+    const normTitle = (raw: string) =>
+      raw
+        .toLowerCase()
+        .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
+        .replace(/[^a-z0-9\s]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    const seedNorm = normTitle(seed.title || "");
+    if (seedNorm) seenTitles.add(seedNorm);
+
     const accepted: Track[] = [];
     const recentJournal = s.journal.slice(0, 45);
     const playedTracks = [seed, ...recentJournal];
+    const junkArtist = /\b(dance hits|uk dance|club music|progressive house|edm house|pop tracks|karaoke|ringtone|tribute band)\b/i;
+
     for (const track of candidates) {
+      const tNorm = normTitle(track?.title || "");
       if (
         !track?.id ||
         track.id === seed.id ||
         seenIds.has(track.id) ||
+        (tNorm && seenTitles.has(tNorm)) ||
         playedTracks.some((played) => sameRecommendedSong(track, played)) ||
         accepted.some((prev) => sameRecommendedSong(track, prev)) ||
-        AVOIDED_RECOMMENDATION_VARIANTS.test(track.title || "")
+        AVOIDED_RECOMMENDATION_VARIANTS.test(track.title || "") ||
+        junkArtist.test(track.artist || "")
       ) {
         continue;
       }
       seenIds.add(track.id);
+      if (tNorm) seenTitles.add(tNorm);
       accepted.push(track);
     }
     if (!accepted.length) return [];
@@ -1148,7 +1166,10 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      candidates = [...candidates, ...memoryTracks()];
+      // Only fall back to local memoryTracks if API returned almost nothing
+      if (candidates.length < 8) {
+        candidates = [...candidates, ...memoryTracks()];
+      }
       return rankRecommendations(candidates, seed);
     },
     [memoryTracks, rankRecommendations],
