@@ -16,12 +16,38 @@
  */
 
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 
-try {
-  (process as { loadEnvFile?: () => void }).loadEnvFile?.();
-} catch {}
+function loadDotEnv(): void {
+  const candidates = [
+    path.resolve(import.meta.dirname || process.cwd(), "..", ".env"),
+    path.resolve(process.cwd(), ".env"),
+  ];
+  for (const file of candidates) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line || line.startsWith("#")) continue;
+        const eq = line.indexOf("=");
+        if (eq <= 0) continue;
+        const key = line.slice(0, eq).trim();
+        let val = line.slice(eq + 1).trim();
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+          val = val.slice(1, -1);
+        }
+        if (key && !process.env[key]) process.env[key] = val;
+      }
+      break;
+    } catch {}
+  }
+}
+
+loadDotEnv();
 
 const execFileAsync = promisify(execFile);
 
