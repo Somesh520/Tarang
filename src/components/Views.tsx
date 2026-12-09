@@ -374,11 +374,14 @@ function HomeView() {
       setErrorMsg(null);
       try {
         if (warm) {
-          const topArtists = buildJournalTopArtists(journalSnap, likedSnap, 3);
+          const nowMs = Date.now();
+          const recent48h = journalSnap.filter((t) => t.playedAt && nowMs - t.playedAt < 48 * 3600 * 1000);
+          const activeJournal = recent48h.length >= 3 ? recent48h : journalSnap.slice(0, 20);
+          const topArtists = buildJournalTopArtists(activeJournal, recent48h.length >= 3 ? {} : likedSnap, 3);
           const seeds = topArtists.length ? topArtists.map((a) => a.name) : taste.seedsFor(3);
           const last = taste.lastPlayed() || journalSnap[0] || null;
-          const repeatPool = buildJournalOnRepeat(journalSnap, likedSnap, 5);
-          const repeatAnchor = repeatPool.find((t) => t.id !== last?.id) || null;
+          const repeatPool = buildJournalOnRepeat(activeJournal, recent48h.length >= 3 ? {} : likedSnap, 5);
+          const repeatAnchor = repeatPool.find((t) => t.id !== last?.id) || journalSnap.find((t) => t.id !== last?.id) || null;
           const results = await Promise.all([
             last
               ? api<{ tracks: Track[] }>(`/api/related?id=${encodeURIComponent(last.id)}&limit=26`).catch(() => ({ tracks: [] }))
@@ -411,15 +414,57 @@ function HomeView() {
           const latestHindiShelf = curated.find((s: any) => s.key === "latest-hindi" || s.key === "pop");
           const freshPool = [...(trendingShelf?.tracks || []), ...(latestHindiShelf?.tracks || [])];
 
-          const rawPool = [...related, ...repeatRelated, ...artistPools.flat(), ...freshPool];
+          const rawPool = [...related, ...repeatRelated, ...freshPool, ...artistPools.flat()];
           const seenPool = new Set<string>();
+          const seenTitles = new Set<string>();
+          const normT = (s: string) =>
+            s
+              .toLowerCase()
+              .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
+              .replace(/[^a-z0-9\s]/g, " ")
+              .replace(/\s+/g, " ")
+              .trim();
           const cleanPool = rawPool.filter((t) => {
-            if (!t?.id || seenPool.has(t.id) || AVOIDED_RECOMMENDATION_VARIANTS.test(t.title || "")) return false;
+            const tn = normT(t?.title || "");
+            if (
+              !t?.id ||
+              seenPool.has(t.id) ||
+              (tn && seenTitles.has(tn)) ||
+              AVOIDED_RECOMMENDATION_VARIANTS.test(t.title || "")
+            ) {
+              return false;
+            }
             seenPool.add(t.id);
+            if (tn) seenTitles.add(tn);
             return true;
           });
-          const recentIds = journalSnap.slice(0, 12).map((t) => t.id);
-          const forYou = taste.rank(cleanPool, { excludeIds: recentIds, limit: 18 });
+          const recentIds = journalSnap.slice(0, 14).map((t) => t.id);
+          const rankedForYou = taste.rank(cleanPool, { excludeIds: recentIds, seed: last as Track | null, limit: 32 });
+          // Interleave by primary artist so no artist dominates #1 and #2 back-to-back
+          const forYou: Track[] = [];
+          const fyPool = [...rankedForYou];
+          const artistSeen = new Map<string, number>();
+          let prevArtist = "";
+          while (fyPool.length > 0 && forYou.length < 18) {
+            let idx = fyPool.findIndex((t) => {
+              const a = (t.artist || "").split(/,|&|\bfeat\.?\b|\bft\.?\b/i)[0].trim().toLowerCase();
+              return a !== prevArtist && (artistSeen.get(a) || 0) < 2;
+            });
+            if (idx === -1) {
+              idx = fyPool.findIndex((t) => {
+                const a = (t.artist || "").split(/,|&|\bfeat\.?\b|\bft\.?\b/i)[0].trim().toLowerCase();
+                return a !== prevArtist;
+              });
+            }
+            if (idx === -1) idx = 0;
+            const [picked] = fyPool.splice(idx, 1);
+            forYou.push(picked);
+            const a = (picked.artist || "").split(/,|&|\bfeat\.?\b|\bft\.?\b/i)[0].trim().toLowerCase();
+            if (a) {
+              prevArtist = a;
+              artistSeen.set(a, (artistSeen.get(a) || 0) + 1);
+            }
+          }
           const becauseRaw = related.filter(
             (t) =>
               t?.id &&
