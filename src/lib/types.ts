@@ -121,5 +121,6 @@ export interface LoungeMessage {
   senderName: string;
   text: string;
   track: Track | null;
+  jamCode?: string | null;
   createdAt: number;
 }

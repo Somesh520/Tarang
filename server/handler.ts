@@ -335,12 +335,13 @@ export async function handleRequest(req: Request): Promise<Response> {
       ) {
         return fail("BAD_CHAT", "A valid visitor id is required.");
       }
-      const body = payload as { id: string; name?: unknown; text?: unknown; track?: unknown };
+      const body = payload as { id: string; name?: unknown; text?: unknown; track?: unknown; jamCode?: unknown };
       const res = postLoungeMessage({
         senderId: body.id,
         senderName: body.name,
         text: body.text,
         track: body.track,
+        jamCode: body.jamCode,
       });
       if (!res.ok) return fail("BAD_CHAT", res.error);
       return json({ ok: true, message: res.message });

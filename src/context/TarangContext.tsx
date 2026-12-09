@@ -243,7 +243,7 @@ interface TarangContextValue {
   loungeListeners: LoungeListener[];
   loungeMessages: LoungeMessage[];
   loungeUnread: number;
-  sendLoungeMessage: (text: string, includeCurrentTrack?: boolean) => Promise<boolean>;
+  sendLoungeMessage: (text: string, includeCurrentTrack?: boolean, includeJam?: boolean) => Promise<boolean>;
 
   // Upcoming Queue
   queueOpen: boolean;
@@ -722,7 +722,9 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           });
           if (!loungeOpenRef.current && msg.senderId !== visitorId) {
             setLoungeUnread((c) => c + 1);
-            const preview = msg.text || (msg.track ? `Dropped "${msg.track.title}"` : "New message");
+            const preview =
+              msg.text ||
+              (msg.jamCode ? `Shared Jam · ${msg.jamCode}` : msg.track ? `Dropped "${msg.track.title}"` : "New message");
             toast(`${msg.senderName}: ${preview}`);
           }
         } catch {}
@@ -750,7 +752,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   }, [loungeVisitorId, toast]);
 
   const sendLoungeMessage = useCallback(
-    async (text: string, includeCurrentTrack = false): Promise<boolean> => {
+    async (text: string, includeCurrentTrack = false, includeJam = false): Promise<boolean> => {
       const visitorId = loungeVisitorId || getOrCreateStorageId("tarang.presence.v1");
       const trimmed = text.trim();
       const attached = includeCurrentTrack && current
@@ -762,13 +764,15 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
             thumbnail: current.thumbnail,
           }
         : null;
-      if (!trimmed && !attached) return false;
+      const attachedJam = includeJam && jamState.active && jamState.code ? jamState.code : null;
+      if (!trimmed && !attached && !attachedJam) return false;
       try {
         const res = await apiPost<{ ok: boolean; message: LoungeMessage }>("/api/lounge/chat", {
           id: visitorId,
           ...(loungeName ? { name: loungeName } : {}),
           text: trimmed,
           track: attached,
+          ...(attachedJam ? { jamCode: attachedJam } : {}),
         });
         if (res?.message) {
           setLoungeMessages((prev) => {
@@ -783,7 +787,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         return false;
       }
     },
-    [loungeVisitorId, loungeName, current, toast],
+    [loungeVisitorId, loungeName, current, jamState.active, jamState.code, toast],
   );
 
   const registerList = useCallback((key: string, tracks: Track[]) => {

@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { useTarang } from "@/context/TarangContext";
-import { CloseIcon, MusicNoteIcon, PlayIcon } from "@/components/Icons";
+import { CloseIcon, JamIcon, MusicNoteIcon, PlayIcon } from "@/components/Icons";
 
 function formatClock(ts: number): string {
   try {
@@ -27,12 +27,14 @@ export function LiveLounge() {
     presenceText,
     current,
     startTrack,
+    jamState,
     joinJam,
   } = useTarang();
 
   const [tab, setTab] = useState<"chat" | "listeners">("chat");
   const [draft, setDraft] = useState("");
   const [attachTrack, setAttachTrack] = useState(false);
+  const [attachJam, setAttachJam] = useState(false);
   const [sending, setSending] = useState(false);
   const [editingName, setEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(loungeName);
@@ -92,13 +94,15 @@ export function LiveLounge() {
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (sending) return;
-    if (!draft.trim() && !(attachTrack && current)) return;
+    const hasJam = attachJam && jamState.active && Boolean(jamState.code);
+    if (!draft.trim() && !(attachTrack && current) && !hasJam) return;
     setSending(true);
-    const ok = await sendLoungeMessage(draft, attachTrack);
+    const ok = await sendLoungeMessage(draft, attachTrack, hasJam);
     setSending(false);
     if (ok) {
       setDraft("");
       setAttachTrack(false);
+      setAttachJam(false);
       inputRef.current?.focus();
     }
   };
@@ -224,6 +228,31 @@ export function LiveLounge() {
                         <span className="lounge-msg-time">{formatClock(msg.createdAt)}</span>
                       </div>
                       {msg.text && <p className="lounge-msg-text">{msg.text}</p>}
+                      {msg.jamCode && (
+                        <div className="lounge-jam-card">
+                          <div className="lounge-jam-card-info">
+                            <span className="jam-live-dot" aria-hidden="true" />
+                            <div>
+                              <strong>Jam · {msg.jamCode}</strong>
+                              <span>Listen together in sync</span>
+                            </div>
+                          </div>
+                          {jamState.active && jamState.code === msg.jamCode ? (
+                            <span className="lounge-jam-joined">Joined</span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="lounge-jam-join"
+                              onClick={() => {
+                                setLoungeOpen(false);
+                                void joinJam(msg.jamCode!, loungeName || undefined);
+                              }}
+                            >
+                              Join Jam
+                            </button>
+                          )}
+                        </div>
+                      )}
                       {msg.track && (
                         <button
                           type="button"
@@ -253,18 +282,35 @@ export function LiveLounge() {
             </div>
 
             <form className="lounge-composer" onSubmit={handleSend}>
-              {current && (
-                <button
-                  type="button"
-                  className={`lounge-attach-btn${attachTrack ? " active" : ""}`}
-                  onClick={() => setAttachTrack((v) => !v)}
-                  title={attachTrack ? "Remove attached song" : "Drop your current song in chat"}
-                >
-                  <MusicNoteIcon />
-                  <span>
-                    {attachTrack ? `Attached: ${current.title}` : `Drop "${current.title}"`}
-                  </span>
-                </button>
+              {(current || (jamState.active && jamState.code)) && (
+                <div className="lounge-attach-row">
+                  {current && (
+                    <button
+                      type="button"
+                      className={`lounge-attach-btn${attachTrack ? " active" : ""}`}
+                      onClick={() => setAttachTrack((v) => !v)}
+                      title={attachTrack ? "Remove attached song" : "Drop your current song in chat"}
+                    >
+                      <MusicNoteIcon />
+                      <span>
+                        {attachTrack ? `Attached: ${current.title}` : `Drop "${current.title}"`}
+                      </span>
+                    </button>
+                  )}
+                  {jamState.active && jamState.code && (
+                    <button
+                      type="button"
+                      className={`lounge-attach-btn${attachJam ? " active" : ""}`}
+                      onClick={() => setAttachJam((v) => !v)}
+                      title={attachJam ? "Remove Jam invite" : "Share your active Jam room in chat"}
+                    >
+                      <JamIcon />
+                      <span>
+                        {attachJam ? `Jam attached: ${jamState.code}` : `Share Jam · ${jamState.code}`}
+                      </span>
+                    </button>
+                  )}
+                </div>
               )}
               <div className="lounge-input-row">
                 <input
@@ -278,7 +324,10 @@ export function LiveLounge() {
                 <button
                   type="submit"
                   className="lounge-send-btn"
-                  disabled={sending || (!draft.trim() && !(attachTrack && current))}
+                  disabled={
+                    sending ||
+                    (!draft.trim() && !(attachTrack && current) && !(attachJam && jamState.active && jamState.code))
+                  }
                 >
                   {sending ? "…" : "Send"}
                 </button>

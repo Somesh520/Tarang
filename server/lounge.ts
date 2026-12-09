@@ -1,3 +1,4 @@
+import { getJamRoomState, normalizeJamCode } from "./jam.ts";
 import type { Track } from "./youtube.ts";
 
 export interface LoungeListener {
@@ -14,6 +15,7 @@ export interface LoungeMessage {
   senderName: string;
   text: string;
   track: Track | null;
+  jamCode?: string | null;
   createdAt: number;
 }
 
@@ -215,11 +217,26 @@ export function leavePresence(id: string): number {
   return count;
 }
 
+function detectActiveJamCode(text: string): string | null {
+  const urlMatch = text.match(/[?&]jam=([A-Za-z0-9]{4,8})/i);
+  if (urlMatch?.[1]) {
+    const code = normalizeJamCode(urlMatch[1]);
+    if (code.length >= 4 && getJamRoomState(code)) return code;
+  }
+  const tokens = text.match(/\b[A-Za-z0-9]{4,8}\b/g) || [];
+  for (const tok of tokens) {
+    const code = normalizeJamCode(tok);
+    if (code.length >= 4 && getJamRoomState(code)) return code;
+  }
+  return null;
+}
+
 export function postLoungeMessage(input: {
   senderId: string;
   senderName?: unknown;
   text: unknown;
   track?: unknown;
+  jamCode?: unknown;
 }): { ok: true; message: LoungeMessage } | { ok: false; error: string } {
   const cleanText = String(input.text ?? "")
     .replace(/\r\n?/g, "\n")
@@ -228,8 +245,17 @@ export function postLoungeMessage(input: {
     .slice(0, 240);
 
   const cleanTrack = sanitizeLoungeTrack(input.track);
-  if (!cleanText && !cleanTrack) {
-    return { ok: false, error: "Message or track is required." };
+  const explicitJam =
+    typeof input.jamCode === "string" ? normalizeJamCode(input.jamCode) : "";
+  const resolvedJam =
+    explicitJam.length >= 4
+      ? explicitJam
+      : cleanText
+        ? detectActiveJamCode(cleanText)
+        : null;
+
+  if (!cleanText && !cleanTrack && !resolvedJam) {
+    return { ok: false, error: "Message, track, or Jam code is required." };
   }
 
   const existing = listeners.get(input.senderId);
@@ -260,6 +286,7 @@ export function postLoungeMessage(input: {
     senderName,
     text: cleanText,
     track: cleanTrack,
+    jamCode: resolvedJam || null,
     createdAt: now,
   };
 
