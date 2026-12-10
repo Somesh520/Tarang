@@ -1068,31 +1068,75 @@ export async function handleRequest(req: Request): Promise<Response> {
       await appendFile(SUPPORT_FILE, `${JSON.stringify(entry)}\n`, "utf8");
       console.log(`[support] Verified ₹${amountInr || "?"} payment ${paymentId}${supporter ? ` from ${supporter}` : ""}`);
 
+      const keyId = process.env.RAZORPAY_KEY_ID?.trim() || "";
       const webhook = process.env.FEEDBACK_WEBHOOK_URL?.trim();
-      if (webhook) {
-        const fields = [
-          ...(amountInr > 0 ? [{ name: "Amount", value: `₹${amountInr} INR`, inline: true }] : []),
-          ...(supporter ? [{ name: "Supporter", value: supporter, inline: true }] : []),
-          { name: "Payment ID", value: paymentId, inline: false },
-          ...(note ? [{ name: "Note", value: note, inline: false }] : []),
-        ];
-        void fetch(webhook, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            username: "Tarang Support",
-            embeds: [
-              {
-                title: "Server Cost Support Received!",
-                description: "Thank you for helping keep Tarang online and ad-free.",
-                color: 0xd9ff4b,
-                fields,
-                timestamp: entry.createdAt,
+      const waOpsUrl = (process.env.WA_OPS_URL || "http://127.0.0.1:8788/send").trim();
+      const waOpsSecret = (process.env.WA_OPS_SECRET || "").trim();
+
+      void (async () => {
+        let contact = "";
+        if (keyId && keySecret) {
+          try {
+            const auth = Buffer.from(`${keyId}:${keySecret}`).toString("base64");
+            const rzpRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`, {
+              headers: { Authorization: `Basic ${auth}` },
+              signal: AbortSignal.timeout(5000),
+            });
+            if (rzpRes.ok) {
+              const p = (await rzpRes.json()) as { contact?: string };
+              if (typeof p?.contact === "string") contact = p.contact.trim();
+            }
+          } catch {}
+        }
+
+        let waStatus = contact ? "Not running" : "No phone number";
+        if (contact && waOpsUrl) {
+          try {
+            const waRes = await fetch(waOpsUrl, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                ...(waOpsSecret ? { "x-wa-secret": waOpsSecret } : {}),
               },
-            ],
-          }),
-        }).catch(() => {});
-      }
+              body: JSON.stringify({ paymentId, contact, supporter, amountInr }),
+              signal: AbortSignal.timeout(3000),
+            });
+            waStatus = waRes.ok ? "✅ Auto-queued" : `⚠️ HTTP ${waRes.status}`;
+          } catch {
+            waStatus = "⚠️ tarang-wa offline";
+          }
+        }
+
+        if (webhook) {
+          const digits = contact.replace(/\D/g, "");
+          const waDigits = digits.length === 10 && /^[6-9]/.test(digits) ? `91${digits}` : digits;
+          const fields = [
+            ...(amountInr > 0 ? [{ name: "Amount", value: `₹${amountInr} INR`, inline: true }] : []),
+            ...(supporter ? [{ name: "Supporter", value: supporter, inline: true }] : []),
+            { name: "Payment ID", value: paymentId, inline: false },
+            ...(contact
+              ? [{ name: "WhatsApp", value: `${waStatus} ([1-tap fallback](https://wa.me/${waDigits}))`, inline: false }]
+              : []),
+            ...(note ? [{ name: "Note", value: note, inline: false }] : []),
+          ];
+          await fetch(webhook, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              username: "Tarang Support",
+              embeds: [
+                {
+                  title: "Server Cost Support Received!",
+                  description: "Thank you for helping keep Tarang online and ad-free.",
+                  color: 0xd9ff4b,
+                  fields,
+                  timestamp: entry.createdAt,
+                },
+              ],
+            }),
+          }).catch(() => {});
+        }
+      })();
 
       return json({
         ok: true,
