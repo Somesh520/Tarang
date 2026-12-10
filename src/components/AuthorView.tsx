@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import Link from "next/link";
 import {
   BrandIcon,
   ExternalLinkIcon,
@@ -165,6 +166,16 @@ export function AuthorView({ standalone = false }: { standalone?: boolean }) {
             </article>
           ))}
         </div>
+
+        <nav className="legal-nav" aria-label="Full Legal Policies" style={{ marginTop: 18 }}>
+          <Link href="/terms" className="legal-nav-pill">Terms of Service</Link>
+          <Link href="/privacy" className="legal-nav-pill">Privacy Policy</Link>
+          <Link href="/dmca" className="legal-nav-pill">Copyright &amp; DMCA Form</Link>
+          <Link href="/third-party-sources" className="legal-nav-pill">Third-Party Sources</Link>
+          <Link href="/disclaimer" className="legal-nav-pill">Disclaimer</Link>
+          <Link href="/grievance" className="legal-nav-pill">Grievance Redressal</Link>
+          <Link href="/donations" className="legal-nav-pill">Donations Policy</Link>
+        </nav>
       </section>
     </div>
   );

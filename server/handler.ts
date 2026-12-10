@@ -7,7 +7,7 @@
  */
 
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,7 +92,29 @@ const PUBLIC_DIR = join(ROOT, "public");
 const DATA_DIR = join(ROOT, "data");
 const FEEDBACK_FILE = join(DATA_DIR, "feedback.jsonl");
 const SUPPORT_FILE = join(DATA_DIR, "support.jsonl");
+const TAKEDOWNS_FILE = join(DATA_DIR, "takedowns.jsonl");
+const BLOCKED_TRACKS_FILE = join(DATA_DIR, "blocked-tracks.json");
 const SCREENSHOTS_DIR = join(DATA_DIR, "screenshots");
+
+let blockedCache: { expiresAt: number; ids: Set<string> } = { expiresAt: 0, ids: new Set() };
+function isTrackBlocked(id: string): boolean {
+  const now = Date.now();
+  if (now > blockedCache.expiresAt) {
+    const next = new Set<string>();
+    try {
+      if (existsSync(BLOCKED_TRACKS_FILE)) {
+        const arr = JSON.parse(readFileSync(BLOCKED_TRACKS_FILE, "utf8"));
+        if (Array.isArray(arr)) {
+          for (const item of arr) {
+            if (typeof item === "string" && item.trim()) next.add(item.trim());
+          }
+        }
+      }
+    } catch {}
+    blockedCache = { expiresAt: now + 30_000, ids: next };
+  }
+  return blockedCache.ids.has(id);
+}
 const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
 const LAUNCH_FILE = join(ROOT, "launch", "index.html");
 const feedbackLimits = new Map<string, number>();
@@ -536,6 +558,7 @@ export async function handleRequest(req: Request): Promise<Response> {
     if (path === "/api/track") {
       const id = url.searchParams.get("id") || "";
       if (!isValidTrackId(id)) return fail("BAD_ID", "Invalid track id.");
+      if (isTrackBlocked(id)) return fail("TRACK_RESTRICTED", "This track reference has been restricted following a rights/grievance notice.", 451);
       const quality = parseQuality(url.searchParams.get("quality"));
 
       let known = cachedMeta(id) ?? null;
@@ -618,6 +641,7 @@ export async function handleRequest(req: Request): Promise<Response> {
     if (path === "/api/stream") {
       const id = url.searchParams.get("id") || "";
       if (!isValidTrackId(id)) return fail("BAD_ID", "Invalid track id.");
+      if (isTrackBlocked(id)) return fail("TRACK_RESTRICTED", "This track reference has been restricted following a rights/grievance notice.", 451);
       const quality = parseQuality(url.searchParams.get("quality"));
 
       let meta = cachedMeta(id) ?? null;
@@ -732,6 +756,88 @@ export async function handleRequest(req: Request): Promise<Response> {
       const name = url.searchParams.get("name")?.trim() || undefined;
       if (code.length < 4) return fail("BAD_JAM", "Jam code is required.");
       return subscribeJamEvents(code, clientId, name);
+    }
+
+    if (path === "/api/takedown") {
+      if (req.method !== "POST") return fail("METHOD_NOT_ALLOWED", "Use POST.", 405);
+      const limited = checkRateLimit("takedown", clientIp(req), 6, 300_000);
+      if (limited) return limited;
+
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await req.json()) as Record<string, unknown>;
+      } catch {
+        return fail("BAD_JSON", "Invalid JSON payload.");
+      }
+
+      const kind = body.kind === "grievance" ? "grievance" : "dmca";
+      const rightsHolderName = String(body.rights_holder_name || "").trim().slice(0, 120);
+      const companyOrOrg = String(body.company_or_organisation || "").trim().slice(0, 140);
+      const contactEmail = String(body.contact_email || "").trim().slice(0, 140);
+      const workDescription = String(body.copyrighted_work_description || "").trim().slice(0, 600);
+      const trackUrl = String(body.tarang_track_url || "").trim().slice(0, 300);
+      const trackId = String(body.track_id || "").trim().slice(0, 64);
+      const explanation = String(body.infringement_explanation || "").trim().slice(0, 1200);
+      const proof = String(body.proof_of_ownership_or_authority || "").trim().slice(0, 400);
+      const goodFaith = Boolean(body.good_faith_declaration);
+      const signature = String(body.electronic_signature || "").trim().slice(0, 120);
+
+      if (!rightsHolderName || !contactEmail || !contactEmail.includes("@") || !explanation || !signature) {
+        return fail("BAD_TAKEDOWN", "Name, valid email, complaint details, and electronic signature are required.");
+      }
+      if (kind === "dmca" && (!workDescription || !goodFaith)) {
+        return fail("BAD_TAKEDOWN", "Work description and good-faith declaration are required for copyright notices.");
+      }
+
+      const referenceId = `${kind === "dmca" ? "dmca" : "grv"}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const createdAt = new Date().toISOString();
+      const entry = {
+        id: referenceId,
+        kind,
+        status: "received",
+        rights_holder_name: rightsHolderName,
+        ...(companyOrOrg ? { company_or_organisation: companyOrOrg } : {}),
+        contact_email: contactEmail,
+        ...(workDescription ? { copyrighted_work_description: workDescription } : {}),
+        ...(trackUrl ? { tarang_track_url: trackUrl } : {}),
+        ...(trackId ? { track_id: trackId } : {}),
+        infringement_explanation: explanation,
+        ...(proof ? { proof_of_ownership_or_authority: proof } : {}),
+        good_faith_declaration: goodFaith,
+        electronic_signature: signature,
+        createdAt,
+      };
+
+      await mkdir(DATA_DIR, { recursive: true });
+      await appendFile(TAKEDOWNS_FILE, `${JSON.stringify(entry)}\n`, "utf8");
+      console.log(`[legal] Received ${kind.toUpperCase()} notice ${referenceId} from ${rightsHolderName} (${contactEmail})`);
+
+      const webhook = process.env.FEEDBACK_WEBHOOK_URL?.trim();
+      if (webhook) {
+        void fetch(webhook, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: "Tarang Legal & Grievance",
+            embeds: [
+              {
+                title: kind === "dmca" ? "⚖️ Copyright / DMCA Notice Received" : "📩 Grievance Redressal Notice Received",
+                description: explanation.slice(0, 400),
+                color: 0xff6b6b,
+                fields: [
+                  { name: "Reference ID", value: referenceId, inline: true },
+                  { name: "From", value: `${rightsHolderName} (${contactEmail})`, inline: true },
+                  ...(trackId ? [{ name: "Track ID", value: trackId, inline: true }] : []),
+                  ...(trackUrl ? [{ name: "Track URL", value: trackUrl, inline: false }] : []),
+                ],
+                timestamp: createdAt,
+              },
+            ],
+          }),
+        }).catch(() => {});
+      }
+
+      return json({ ok: true, referenceId, receivedAt: createdAt });
     }
 
     if (path === "/api/feedback") {
