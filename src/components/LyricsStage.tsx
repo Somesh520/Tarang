@@ -16,6 +16,7 @@ import {
   PlaylistAddIcon,
   PrevIcon,
   RepeatIcon,
+  ShareIcon,
   ShuffleIcon,
 } from "./Icons";
 
@@ -43,6 +44,7 @@ export function LyricsStage() {
     toggleShuffle,
     prevTrack,
     togglePlay,
+    shareTrack,
     nextTrack,
     toggleRepeat,
     toggleLike,
@@ -209,6 +211,17 @@ export function LyricsStage() {
               }}
             >
               {isBusy ? <span className="toast-spinner" /> : isDl ? <CheckIcon /> : <DownloadIcon />}
+            </button>
+            <button
+              className="icon-btn"
+              id="stageShare"
+              title="Share song link"
+              aria-label="Share song link"
+              onClick={() => {
+                if (current) void shareTrack(current);
+              }}
+            >
+              <ShareIcon />
             </button>
           </div>
 

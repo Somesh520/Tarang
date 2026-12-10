@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { HOME_QUICK, useTarang } from "@/context/TarangContext";
 import { api } from "@/lib/api";
 import { AVOIDED_RECOMMENDATION_VARIANTS, fmtTime, loadStore, sameRecommendedSong, upgradeThumbnail } from "@/lib/store";
-import { buildJournalOnRepeat, buildJournalTopArtists, taste } from "@/lib/taste";
+import { buildJournalOnRepeat, buildJournalTopArtists, splitArtistNames, taste } from "@/lib/taste";
 import type { ShelfData, Track } from "@/lib/types";
 import { CheckIcon, HeartIcon, ListIcon, MoreIcon, PlayIcon, TrashIcon } from "./Icons";
 import { AuthorView } from "./AuthorView";
@@ -769,6 +769,22 @@ function HomeView() {
 function SearchView() {
   const { searchQuery, searchResults, searchLoading, searchError, runSearch, playFromList, store } = useTarang();
 
+  const matchedArtists = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of searchResults) {
+      for (const name of splitArtistNames(t.artist || "")) {
+        const clean = name.trim();
+        if (clean.length >= 2) {
+          counts.set(clean, (counts.get(clean) || 0) + 1);
+        }
+      }
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([name]) => name);
+  }, [searchResults]);
+
   if (!searchQuery && !searchResults.length && !searchLoading) {
     return (
       <div className="greeting">
@@ -807,7 +823,16 @@ function SearchView() {
         <EmptyState title="No matches" text="Try a song title, an artist, or a film name." />
       ) : (
         <>
-          <div className="section-head" style={{ marginTop: 24 }}>
+          {matchedArtists.length > 0 && (
+            <div className="chips" style={{ marginTop: 14, marginBottom: 4 }}>
+              {matchedArtists.map((artist) => (
+                <button key={artist} onClick={() => void runSearch(artist)}>
+                  All by {artist}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="section-head" style={{ marginTop: 20 }}>
             <h2>Songs</h2>
             <button
               className="more"

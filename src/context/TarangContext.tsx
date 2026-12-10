@@ -231,6 +231,7 @@ interface TarangContextValue {
   leaveJam: () => void;
   syncJamAudioGesture: () => Promise<void>;
   copyText: (text: string, label?: string) => Promise<void>;
+  shareTrack: (track: Track) => Promise<void>;
 
   // Live Lounge (Online Listeners & Chat)
   loungeOpen: boolean;
@@ -490,6 +491,25 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [toast],
+  );
+
+  const shareTrack = useCallback(
+    async (track: Track) => {
+      if (!track?.id) return;
+      const url = `${window.location.origin}/?track=${encodeURIComponent(track.id)}`;
+      const title = `${track.title} · Tarang`;
+      const text = `Listen to "${track.title}" by ${track.artist} on Tarang`;
+      if (typeof navigator.share === "function") {
+        try {
+          await navigator.share({ title, text, url });
+          return;
+        } catch (err) {
+          if ((err as Error)?.name === "AbortError") return;
+        }
+      }
+      await copyText(url, "Song link copied");
+    },
+    [copyText],
   );
 
   // Hydrate client state
@@ -2221,6 +2241,19 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!hydrated) return;
     const params = new URLSearchParams(window.location.search);
+    const urlTrack = params.get("track");
+    if (urlTrack) {
+      params.delete("track");
+      const clean = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}${window.location.hash}`;
+      window.history.replaceState(null, "", clean);
+      api<{ track?: Track }>(`/api/track?id=${encodeURIComponent(urlTrack)}`)
+        .then((data) => {
+          if (data?.track) void startTrack(data.track);
+        })
+        .catch(() => {
+          toast("Couldn't load shared track", "err");
+        });
+    }
     const urlCode = params.get("jam");
     if (urlCode) {
       params.delete("jam");
@@ -2240,7 +2273,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     } catch {
       /* ignore */
     }
-  }, [hydrated, joinJam, saveJamSession, toast]);
+  }, [hydrated, joinJam, saveJamSession, startTrack, toast]);
 
   // Create & wire dual <audio> ping-pong pool for zero-gap screen-off playback without Blob revocations
   useEffect(() => {
@@ -2611,7 +2644,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       setSearchLoading(true);
       setSearchError(null);
       try {
-        const data = await api<{ tracks: Track[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=28`);
+        const data = await api<{ tracks: Track[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=40`);
         if (searchQueryRef.current !== q) return;
         const clean = registerList("results", data.tracks || []);
         setSearchResults(clean);
@@ -3023,6 +3056,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       leaveJam: () => leaveJamLocal(true),
       syncJamAudioGesture,
       copyText,
+      shareTrack,
       loungeOpen,
       setLoungeOpen,
       loungeVisitorId,
@@ -3119,6 +3153,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       leaveJamLocal,
       syncJamAudioGesture,
       copyText,
+      shareTrack,
       loungeOpen,
       loungeVisitorId,
       loungeName,

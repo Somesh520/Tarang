@@ -11,6 +11,7 @@ import {
   PlaylistAddIcon,
   PlusIcon,
   RadioIcon,
+  ShareIcon,
   TrashIcon,
 } from "./Icons";
 
@@ -25,6 +26,7 @@ export function ModalsAndOverlays() {
     removeDownload,
     startRadio,
     addToQueue,
+    shareTrack,
     addTrackToPlaylist,
     removeTrackFromPlaylist,
     dislikeTrack,
@@ -140,6 +142,16 @@ export function ModalsAndOverlays() {
             <button className="pop-item" onClick={() => void startRadio(pTrack)}>
               <RadioIcon />
               Start recommendations from here
+            </button>
+            <button
+              className="pop-item"
+              onClick={() => {
+                closePopover();
+                void shareTrack(pTrack);
+              }}
+            >
+              <ShareIcon />
+              Share song link
             </button>
             <div className="pop-sep" />
             {popover.playlistId && (
