@@ -1601,7 +1601,10 @@ body.stage-open{overflow:hidden}
     width:100%;max-width:100%;border-left:0;
     background:rgba(10,12,15,.98);
   }
-  .lounge-head{padding:12px 14px 10px}
+  .lounge-head{
+    padding:max(14px,calc(env(safe-area-inset-top,0px) + 10px)) max(14px,env(safe-area-inset-right,0px)) 10px max(14px,env(safe-area-inset-left,0px));
+  }
+  .lounge-close{width:36px;height:36px;flex:none}
   .lounge-identity{padding:8px 14px}
   .lounge-tabs{padding:8px 14px}
   .lounge-feed,.lounge-listeners{padding:12px 14px}
