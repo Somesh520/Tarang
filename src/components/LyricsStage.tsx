@@ -283,20 +283,7 @@ export function LyricsStage() {
                       style={{ "--dist": dist } as React.CSSProperties}
                       onClick={() => seekToTime(line.t)}
                     >
-                      {(lyricsTimings[i] || []).map((word, wi) => (
-                        <span
-                          key={wi}
-                          className={`ly-w${
-                            i === activeLyricIndex && wi < activeWordIndex
-                              ? " on"
-                              : i === activeLyricIndex && wi === activeWordIndex
-                                ? " now"
-                                : ""
-                          }`}
-                        >
-                          {word.text}
-                        </span>
-                      ))}
+                      {line.text || (lyricsTimings[i] || []).map((word) => word.text).join(" ")}
                     </button>
                   );
                 })}
