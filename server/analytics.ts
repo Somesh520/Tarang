@@ -234,7 +234,7 @@ export function renderSomeDashboardHtml(): string {
     body{
       margin:0;background:var(--bg);color:var(--text);
       font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-      padding:20px;min-height:100vh;
+      padding:18px;min-height:100vh;overflow-x:hidden;
     }
     .wrap{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
     header{
@@ -447,7 +447,7 @@ export function renderSomeDashboardHtml(): string {
       sEl.innerHTML = (d.topSongs || []).length
         ? d.topSongs.slice(0, 6).map((s) =>
             '<div class="song">' +
-              '<img src="' + esc(s.thumbnail || "/icons/icon-192.png") + '" onerror="this.style.visibility=\'hidden\'" />' +
+              '<img src="' + esc(s.thumbnail || "/icons/icon-192.png") + '" onerror="this.style.opacity=0" />' +
               '<div class="meta"><div class="t">' + esc(s.title) + '</div><div class="a">' + esc(s.artist || "Unknown") + '</div></div>' +
               '<div class="c">' + s.count + '</div>' +
             '</div>'
