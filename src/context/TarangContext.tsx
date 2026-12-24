@@ -1531,10 +1531,13 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       const jamCuePaused = Boolean(jamOpts?.fromJam && jamOpts.jamPlaying === false);
       if (!jamCuePaused) beginTransitionBridge();
 
-      // Decide which slot plays cleanTrack: swap to standby so activeAudio isn't torn down mid-transition
+      // Decide which slot plays cleanTrack: swap to standby while visible so activeAudio isn't torn down mid-transition.
+      // When the screen is off / page is hidden, keep the same already-unlocked audio element so mobile OSes
+      // don't drop or throttle the background audio session on the next track.
       const prevSlot = activeSlotRef.current;
       const prevAudio = pool[prevSlot];
-      const nextSlot: 0 | 1 = prevAudio.getAttribute("src") ? (prevSlot === 0 ? 1 : 0) : prevSlot;
+      const isHidden = typeof document !== "undefined" && document.hidden;
+      const nextSlot: 0 | 1 = !isHidden && prevAudio.getAttribute("src") ? (prevSlot === 0 ? 1 : 0) : prevSlot;
       const audio = pool[nextSlot];
       const staged = stagedTrackRef.current;
       const isPreStaged = Boolean(
@@ -2468,16 +2471,43 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         }, 900);
       };
 
+      let stallTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearStallTimer = () => {
+        if (stallTimer) {
+          clearTimeout(stallTimer);
+          stallTimer = null;
+        }
+      };
+      const onStalled = () => {
+        if (!isActive() || el.paused || el.ended) return;
+        clearStallTimer();
+        stallTimer = setTimeout(() => {
+          stallTimer = null;
+          if (!isActive() || el.paused || el.ended || !el.getAttribute("src")) return;
+          if (el.readyState < 3) {
+            startAudioKeepalive();
+            el.play().catch(() => {});
+          }
+        }, 3500);
+      };
+      const onPlayingWithClear = () => {
+        clearStallTimer();
+        onPlaying();
+      };
+
       el.addEventListener("loadedmetadata", onLoadedMetadata);
       el.addEventListener("timeupdate", updateProgress);
       el.addEventListener("progress", updateProgress);
       el.addEventListener("play", onPlay);
       el.addEventListener("pause", onPause);
-      el.addEventListener("playing", onPlaying);
+      el.addEventListener("playing", onPlayingWithClear);
+      el.addEventListener("stalled", onStalled);
+      el.addEventListener("waiting", onStalled);
       el.addEventListener("ended", onEnded);
       el.addEventListener("error", onError);
 
       return () => {
+        clearStallTimer();
         el.pause();
         el.removeAttribute("src");
         el.load();
@@ -2486,7 +2516,9 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         el.removeEventListener("progress", updateProgress);
         el.removeEventListener("play", onPlay);
         el.removeEventListener("pause", onPause);
-        el.removeEventListener("playing", onPlaying);
+        el.removeEventListener("playing", onPlayingWithClear);
+        el.removeEventListener("stalled", onStalled);
+        el.removeEventListener("waiting", onStalled);
         el.removeEventListener("ended", onEnded);
         el.removeEventListener("error", onError);
       };

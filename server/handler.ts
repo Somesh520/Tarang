@@ -452,13 +452,26 @@ export async function handleRequest(req: Request): Promise<Response> {
         if (seed) rememberMeta(seed);
       }
 
+      const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+        Promise.race([
+          promise,
+          new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+        ]);
+
       let tracks: Track[] = [];
       if (isSaavnTrackId(id)) {
         tracks = await saavnRelated(id, limit).catch(() => []);
         if (tracks.length < 6) {
-          const ytId = await resolveAudioId(id).catch(() => null);
-          if (ytId) {
-            const ytRel = await relatedTracks(ytId, limit, seed ? `${seed.title} ${seed.artist}` : undefined).catch(() => []);
+          const ytRel = await withTimeout(
+            (async () => {
+              const ytId = await resolveAudioId(id).catch(() => null);
+              if (!ytId) return [] as Track[];
+              return relatedTracks(ytId, limit, seed ? `${seed.title} ${seed.artist}` : undefined).catch(() => []);
+            })(),
+            tracks.length > 0 ? 1800 : 3000,
+            [] as Track[],
+          );
+          if (ytRel.length > 0) {
             const seen = new Set(tracks.map((t) => t.id));
             tracks = [...tracks, ...ytRel.filter((t) => !seen.has(t.id))].slice(0, limit);
           }
@@ -490,21 +503,30 @@ export async function handleRequest(req: Request): Promise<Response> {
       const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 24, 1), 40);
       const country = detectCountry(req, url);
 
+      const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+        Promise.race([
+          promise,
+          new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+        ]);
+
       let tracks = await saavnSearch(q, limit).catch(() => []);
       const qWords = q.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
-      const topTitle = tracks[0]?.title.toLowerCase() || "";
+      const topHay = `${tracks[0]?.title || ""} ${tracks[0]?.artist || ""}`.toLowerCase();
       const hasStrongTitleHit =
         tracks.length > 0 &&
         qWords.length > 0 &&
-        qWords.filter((w) => topTitle.includes(w)).length / qWords.length >= 0.7;
+        qWords.filter((w) => topHay.includes(w)).length / qWords.length >= 0.7;
       const tryLyricSearch = (qWords.length >= 3 && !hasStrongTitleHit) || tracks.length < 4;
 
-      if (tryLyricSearch || tracks.length < Math.min(8, limit)) {
+      if (tryLyricSearch || (tracks.length < 4 && tracks.length < limit)) {
+        const fallbackMs = tracks.length > 0 ? 1800 : 4000;
         const [ytTracks, lyricHits] = await Promise.all([
-          tracks.length < Math.min(8, limit) || tryLyricSearch
-            ? searchTracks(q, limit, country).catch(() => [])
+          tracks.length < 4 || tryLyricSearch
+            ? withTimeout(searchTracks(q, limit, country).catch(() => []), fallbackMs, [])
             : Promise.resolve([]),
-          tryLyricSearch ? findSongsByLyric(q, 3).catch(() => []) : Promise.resolve([]),
+          tryLyricSearch
+            ? withTimeout(findSongsByLyric(q, 3).catch(() => []), fallbackMs, [])
+            : Promise.resolve([]),
         ]);
 
         const lyricResolved: Track[] = [];
