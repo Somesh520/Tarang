@@ -1333,39 +1333,16 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     const targetId = track.id;
     prefetchStateRef.current = { id: targetId, abort: ac };
 
-    fetch(`/api/stream?id=${encodeURIComponent(targetId)}&prefetch=1`, { signal: ac.signal })
-      .then(async (res) => {
-        if (!res.ok) {
-          if (prefetchStateRef.current?.id === targetId) prefetchStateRef.current = null;
-          return;
-        }
-        const blob = await res.blob();
-        if (ac.signal.aborted || !blob.size) {
-          if (prefetchStateRef.current?.id === targetId) prefetchStateRef.current = null;
-          return;
-        }
-        const blobUrl = URL.createObjectURL(blob);
-        // Never touch whichever slot is currently playing; stage strictly on standby if still needed
-        const curPool = audioPoolRef.current;
-        const curStandbySlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
-        if (!curPool || upcomingTrackRef.current?.id !== targetId || standbyUnlockingRef.current) {
-          URL.revokeObjectURL(blobUrl);
-          if (prefetchStateRef.current?.id === targetId) prefetchStateRef.current = null;
-          return;
-        }
-        if (stagedTrackRef.current) {
-          URL.revokeObjectURL(stagedTrackRef.current.blobUrl);
-        }
-        const standbyEl = curPool[curStandbySlot];
-        stagedTrackRef.current = { slot: curStandbySlot, trackId: targetId, blobUrl };
-        standbyEl.preload = "auto";
-        standbyEl.muted = storeRef.current.muted;
-        standbyEl.volume = storeRef.current.muted ? 0 : storeRef.current.volume;
-        standbyEl.src = blobUrl;
-        standbyEl.load();
-        if (prefetchStateRef.current?.id === targetId) prefetchStateRef.current = null;
-      })
+    // Warm the server's 256 KB RAM head cache without pulling a full 7+ MB blob over the tunnel.
+    // When playback switches to this track, <audio> streams it cleanly in ~9-second 206 chunks.
+    fetch(`/api/stream?id=${encodeURIComponent(targetId)}&prefetch=1`, {
+      method: "HEAD",
+      signal: ac.signal,
+    })
       .catch(() => {
+        /* non-blocking prewarm */
+      })
+      .finally(() => {
         if (prefetchStateRef.current?.id === targetId) prefetchStateRef.current = null;
       });
   }, []);

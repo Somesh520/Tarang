@@ -8,7 +8,13 @@ export function parseQuality(raw: string | null): Quality {
 }
 
 const HEAD_BYTES = 256 * 1024; // ~12-16s instant audio head per track
+const CHUNK_SECONDS = 9; // Serve ~9-second 206 chunks on open-ended <audio> range requests
 const MAX_CACHE_BYTES = 24 * 1024 * 1024; // 24 MB safe LRU budget on tablet
+
+function chunkBytesForBitrate(bitrateKbps: number): number {
+  const bytesPerSec = (Math.max(96, Number(bitrateKbps) || 160) * 1000) / 8;
+  return Math.min(Math.max(Math.round(bytesPerSec * CHUNK_SECONDS), HEAD_BYTES), 768 * 1024);
+}
 const BROWSER_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -119,10 +125,13 @@ function serveFromHeadCache(
 ): Response | null {
   if (reqRange.start >= cached.head.length) return null;
 
+  const chunkSize = chunkBytesForBitrate(cached.bitrateKbps);
   const effectiveEnd =
     reqRange.end !== null
       ? Math.min(reqRange.end, cached.totalBytes - 1)
-      : cached.totalBytes - 1;
+      : reqRange.hasRange
+        ? Math.min(reqRange.start + chunkSize - 1, cached.totalBytes - 1)
+        : cached.totalBytes - 1;
 
   // 1) Entire requested range sits inside cached 256KB RAM head -> zero upstream fetch!
   if (reqRange.hasRange && effectiveEnd < cached.head.length) {
@@ -180,7 +189,7 @@ function serveFromHeadCache(
                 "User-Agent": BROWSER_UA,
                 Accept: "*/*",
                 "Accept-Language": "en-US,en;q=0.9",
-                Range: `bytes=${tailStart}-${reqRange.end !== null ? effectiveEnd : ""}`,
+                Range: `bytes=${tailStart}-${reqRange.hasRange || reqRange.end !== null ? effectiveEnd : ""}`,
               },
               redirect: "follow",
               signal: abort.signal,
@@ -266,7 +275,12 @@ export async function streamAudio(req: Request, videoId: string, quality: Qualit
       Accept: "*/*",
       "Accept-Language": "en-US,en;q=0.9",
     };
-    if (rawRange) headers.Range = rawRange;
+    if (reqRange.hasRange && reqRange.end === null) {
+      const chunkEnd = reqRange.start + chunkBytesForBitrate(quality === "hifi" ? 320 : 160) - 1;
+      headers.Range = `bytes=${reqRange.start}-${chunkEnd}`;
+    } else if (rawRange) {
+      headers.Range = rawRange;
+    }
 
     const abort = new AbortController();
     let upstream: Response;
@@ -469,6 +483,7 @@ export async function headAudio(videoId: string, quality: Quality): Promise<Resp
     });
   }
   const resolved = await resolve(videoId, quality);
+  void prewarmTrackHead(videoId, quality);
   return new Response(null, {
     status: 200,
     headers: {
