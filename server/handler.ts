@@ -30,6 +30,7 @@ import {
 } from "./resolver.ts";
 import { fetchLyrics, findSongsByLyric } from "./lyrics.ts";
 import { audioHeadCacheStats, headAudio, parseQuality, prewarmTrackHead, streamAudio } from "./stream.ts";
+import { getAnalyticsSummary, recordAnalyticsPlay, renderSomeDashboardHtml } from "./analytics.ts";
 
 const HOME_CACHE_TTL_MS = 5 * 60_000;
 const PREWARM_LIMIT = 8;
@@ -228,6 +229,15 @@ function logSongPlay(req: Request, id: string) {
   const meta = cachedMeta(id);
   const label = meta ? `${meta.title}${meta.artist ? ` · ${meta.artist}` : ""}` : id;
   console.log(`[play] ${label} · ${country} · #${anonTag}`);
+  recordAnalyticsPlay({
+    id,
+    title: meta?.title || id,
+    artist: meta?.artist || "",
+    thumbnail: meta?.thumbnail || "",
+    country,
+    anonTag,
+    userAgent: req.headers.get("user-agent") || "",
+  });
 }
 
 const MIME: Record<string, string> = {
@@ -347,6 +357,30 @@ export async function handleRequest(req: Request): Promise<Response> {
         return json({ ok: true, activeVisitors: leavePresence(payload.id) });
       }
       return json({ ok: false });
+    }
+
+    if (path === "/some" || path === "/some/") {
+      return new Response(renderSomeDashboardHtml(), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    if (path === "/api/some") {
+      if (req.method !== "GET") return fail("METHOD_NOT_ALLOWED", "Use GET.", 405);
+      const snap = getLoungeSnapshot();
+      const now = Date.now();
+      const liveListeners = (snap.listeners || []).map((u) => ({
+        name: u.name || "Listener",
+        song: u.track?.title,
+        artist: u.track?.artist,
+        jamCode: u.jamCode ?? undefined,
+        idleSec: Math.max(0, Math.floor((now - (u.lastSeen || now)) / 1000)),
+      }));
+      return json(getAnalyticsSummary(snap.activeVisitors, liveListeners));
     }
 
     if (path === "/api/lounge") {
@@ -632,13 +666,23 @@ export async function handleRequest(req: Request): Promise<Response> {
       const existing = vibeCache.get(cacheKey);
       if (existing) return json(existing);
 
+      const pickLine = (seed: string, lines: string[]): string => {
+        let h = 0;
+        for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) | 0;
+        return lines[Math.abs(h) % lines.length];
+      };
+
       const fallbackVibe = (t: string, a: string): VibeResult => {
         const hay = `${t} ${a}`.toLowerCase();
         if (/\b(sad|dard|bewafa|rona|tanhai|alvida|broken|heartbreak|cry|tears|judai|yaad|alone|pain|gham|afsos)\b/.test(hay)) {
           return {
             mood: "sad",
-            label: "Sad",
-            reaction: "feeling the feels…",
+            label: "Late Night Feels",
+            reaction: pickLine(hay, [
+              "chup-chaap suno, aaj dil thoda bhaari hai",
+              "earphones on, purani yaadein phir se alive",
+              "koi nahi hai aas-paas, bas ye gaana aur shaanti",
+            ]),
             gesture: "droop",
             eyes: "cry",
             mouth: "frown",
@@ -646,7 +690,7 @@ export async function handleRequest(req: Request): Promise<Response> {
             blush: 0.14,
             earTilt: -20,
             headphones: true,
-            scale: 0.94,
+            scale: 0.96,
             tempoMs: 2600,
             color: "#60a5fa",
             source: "local",
@@ -655,8 +699,12 @@ export async function handleRequest(req: Request): Promise<Response> {
         if (/\b(love|ishq|pyar|dil|romantic|tere|mera|sanam|mohabbat|jaan|rabba|humsafar|saiyaara)\b/.test(hay)) {
           return {
             mood: "romantic",
-            label: "Romantic",
-            reaction: "heart is melting~",
+            label: "Soft Love",
+            reaction: pickLine(hay, [
+              "dil seedha slow-motion me chala gaya hai",
+              "kisi khaas ki yaad aa rahi na abhi?",
+              "ye chorus sunke smile ruk hi nahi rahi",
+            ]),
             gesture: "sway",
             eyes: "heart",
             mouth: "smile",
@@ -664,7 +712,7 @@ export async function handleRequest(req: Request): Promise<Response> {
             blush: 0.62,
             earTilt: 4,
             headphones: true,
-            scale: 1,
+            scale: 1.01,
             tempoMs: 1800,
             color: "#fb7185",
             source: "local",
@@ -673,8 +721,12 @@ export async function handleRequest(req: Request): Promise<Response> {
         if (/\b(party|dj|dance|club|bass|banger|hype|remix|drop|patiala|bhangra|lit|fire|nachna)\b/.test(hay)) {
           return {
             mood: "party",
-            label: "Party",
-            reaction: "full volume vibe!",
+            label: "Full Banger",
+            reaction: pickLine(hay, [
+              "volume full karo, aaj padosi bhi naachenge",
+              "bass drop pe seedha energy 100%",
+              "repeat pe daal do, yeh banger rukna nahi chahiye",
+            ]),
             gesture: "headbang",
             eyes: "sparkle",
             mouth: "sing",
@@ -691,8 +743,12 @@ export async function handleRequest(req: Request): Promise<Response> {
         if (/\b(lofi|lo-fi|chill|rain|sleep|night|slowed|reverb|acoustic|unplugged|calm)\b/.test(hay)) {
           return {
             mood: "chill",
-            label: "Chill",
-            reaction: "floating softly…",
+            label: "Midnight Chill",
+            reaction: pickLine(hay, [
+              "dim lights, earphones on, duniya mute",
+              "bas yeh gaana aur thandi hawa — sorted",
+              "stress off, slow vibe mode activated",
+            ]),
             gesture: "purr",
             eyes: "chill",
             mouth: "smile",
@@ -700,7 +756,7 @@ export async function handleRequest(req: Request): Promise<Response> {
             blush: 0.3,
             earTilt: -4,
             headphones: true,
-            scale: 0.98,
+            scale: 0.99,
             tempoMs: 2400,
             color: "#a78bfa",
             source: "local",
@@ -709,8 +765,11 @@ export async function handleRequest(req: Request): Promise<Response> {
         if (/\b(bhajan|aarti|mantra|devotional|shiva|krishna|ram|hanuman|allah|waheguru)\b/.test(hay)) {
           return {
             mood: "chill",
-            label: "Peaceful",
-            reaction: "pure calm energy",
+            label: "Pure Peace",
+            reaction: pickLine(hay, [
+              "mann bilkul shaant, positive energy full",
+              "aankhein band karo, bas sukoon mehsoos karo",
+            ]),
             gesture: "purr",
             eyes: "closed",
             mouth: "smile",
@@ -718,7 +777,7 @@ export async function handleRequest(req: Request): Promise<Response> {
             blush: 0.28,
             earTilt: -6,
             headphones: false,
-            scale: 0.98,
+            scale: 0.99,
             tempoMs: 2400,
             color: "#fbbf24",
             source: "local",
@@ -726,13 +785,17 @@ export async function handleRequest(req: Request): Promise<Response> {
         }
         return {
           mood: "happy",
-          label: "Vibing",
-          reaction: "head-bobbing along!",
+          label: "Good Vibes",
+          reaction: pickLine(hay, [
+            "mood ekdum sorted, bas loop pe bajne do",
+            "yeh track sunke din ban gaya yaar",
+            "light smile, full vibe — perfect pick",
+          ]),
           gesture: "vibing",
           eyes: "happy",
           mouth: "smile",
           emojis: ["♪", "✨", "♫"],
-          blush: 0.36,
+          blush: 0.38,
           earTilt: 6,
           headphones: true,
           scale: 1,
@@ -750,37 +813,164 @@ export async function handleRequest(req: Request): Promise<Response> {
       }
 
       try {
-        const groqRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            "Content-Type": "application/json",
+        const searchSongHistory = async (query: string): Promise<string> => {
+          const cleanQ = query.trim().slice(0, 140) || `${title} ${artist}`.trim();
+          const [wikiInfo, lyricInfo] = await Promise.all([
+            (async () => {
+              try {
+                const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(`${cleanQ} song`)}&format=json&srlimit=1`;
+                const sRes = await fetch(searchUrl, {
+                  headers: { "User-Agent": "TarangMusic/1.0" },
+                  signal: AbortSignal.timeout(2500),
+                });
+                if (!sRes.ok) return "";
+                const sData = (await sRes.json()) as { query?: { search?: Array<{ title?: string; snippet?: string }> } };
+                const hit = sData.query?.search?.[0];
+                if (!hit?.title) return "";
+                const extUrl = `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exchars=500&titles=${encodeURIComponent(hit.title)}&format=json`;
+                const eRes = await fetch(extUrl, {
+                  headers: { "User-Agent": "TarangMusic/1.0" },
+                  signal: AbortSignal.timeout(2500),
+                });
+                if (!eRes.ok) {
+                  return `${hit.title}: ${(hit.snippet || "").replace(/<[^>]+>/g, "")}`;
+                }
+                const eData = (await eRes.json()) as { query?: { pages?: Record<string, { extract?: string }> } };
+                const page = Object.values(eData.query?.pages || {})[0];
+                return page?.extract ? `${hit.title}: ${page.extract.slice(0, 500)}` : "";
+              } catch {
+                return "";
+              }
+            })(),
+            (async () => {
+              try {
+                const lRes = await fetch(
+                  `https://lrclib.net/api/search?q=${encodeURIComponent(`${title} ${artist}`.trim())}`,
+                  { headers: { "User-Agent": "TarangMusic/1.0" }, signal: AbortSignal.timeout(2500) },
+                );
+                if (!lRes.ok) return "";
+                const items = (await lRes.json()) as Array<{ trackName?: string; artistName?: string; albumName?: string; plainLyrics?: string }>;
+                const first = items?.[0];
+                if (!first) return "";
+                const snippet = (first.plainLyrics || "").replace(/\s+/g, " ").trim().slice(0, 280);
+                return `Album: ${first.albumName || "unknown"} | Lyrics theme: ${snippet}`;
+              } catch {
+                return "";
+              }
+            })(),
+          ]);
+          const combined = [wikiInfo && `Wikipedia: ${wikiInfo}`, lyricInfo && `LRCLIB: ${lyricInfo}`]
+            .filter(Boolean)
+            .join("\n");
+          return combined || "No external song history found; conclude using the song title and artist.";
+        };
+
+        const groqUrl = "https://api.groq.com/openai/v1/chat/completions";
+        const groqModel = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
+        const systemPrompt =
+          'You direct a cute animated SVG orange cat companion reacting to a song on Tarang (Indian + global music player). You have the tool `search_song_history` — call it to look up the song\'s real history, movie/album, release context, and lyrics theme before concluding.\nAfter getting facts, respond ONLY with compact JSON:\n{"mood":"sad|happy|romantic|chill|energetic|party","label":"1-2 crisp words","reaction":"short phrase","gesture":"headbang|bounce|sway|droop|purr|jump|vibing|sleep","eyes":"heart|sparkle|happy|cry|chill|closed|wide","mouth":"smile|sing|frown|smirk|ooh|sleep","emojis":["e1","e2"],"blush":0.0-0.8,"earTilt":-22 to 14,"headphones":true|false,"scale":0.94-1.06,"tempoMs":380-2800,"color":"#bright-hex"}\nAlways pick a BRIGHT color visible on dark #0c0f15 (e.g. #60a5fa, #fb7185, #d9ff4b, #a78bfa, #fbbf24, #34d399). Never dark gray.';
+
+        const tools = [
+          {
+            type: "function",
+            function: {
+              name: "search_song_history",
+              description: "Look up a song's background history, movie/album, release info, and lyrics theme via Wikipedia and LRCLIB.",
+              parameters: {
+                type: "object",
+                properties: {
+                  query: { type: "string", description: "Song title and artist name" },
+                },
+                required: ["query"],
+              },
+            },
           },
+        ];
+
+        type GroqMsg = {
+          role: "system" | "user" | "assistant" | "tool";
+          content: string | null;
+          tool_call_id?: string;
+          tool_calls?: Array<{ id: string; type: string; function: { name: string; arguments: string } }>;
+        };
+
+        const messages: GroqMsg[] = [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: `Research and conclude the vibe for: "${title}" by "${artist || "Unknown"}"` },
+        ];
+
+        // Step 1: Ask Groq (with tool access)
+        const firstRes = await fetch(groqUrl, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
           body: JSON.stringify({
-            model: process.env.GROQ_MODEL || "openai/gpt-oss-20b",
-            temperature: 0.4,
-            max_tokens: 520,
+            model: groqModel,
+            temperature: 0.35,
+            max_tokens: 560,
             reasoning_effort: "low",
-            response_format: { type: "json_object" },
-            messages: [
-              {
-                role: "system",
-                content:
-                  'You direct a cute animated SVG orange cat pet reacting to a song (Hindi, Punjabi, English, etc.). Respond ONLY with compact JSON:\n{"mood":"sad|happy|romantic|chill|energetic|party","label":"1-2 words","reaction":"cute 3-5 word cat feeling","gesture":"headbang|bounce|sway|droop|purr|jump|vibing|sleep","eyes":"heart|sparkle|happy|cry|chill|closed|wide","mouth":"smile|sing|frown|smirk|ooh|sleep","emojis":["e1","e2"],"blush":0.0-0.8,"earTilt":-22 to 14,"headphones":true|false,"scale":0.92-1.06,"tempoMs":380-2800,"color":"#hex"}\nPick emojis, gesture, eyes, mouth, earTilt, blush, tempoMs, and color specifically matching this exact song\'s vibe (e.g. sad: droop+cry+frown+earTilt -20+#60a5fa; love: sway+heart+smile+earTilt 4+#fb7185; party/hype: headbang/jump+sparkle/wide+sing+earTilt 10+#d9ff4b+fast tempoMs; chill/lofi: purr+chill+smile+#a78bfa; devotional: purr+closed+smile+headphones false+#fbbf24). Keep emojis to 2 expressive emojis.',
-              },
-              {
-                role: "user",
-                content: `Song: "${title}" by "${artist || "Unknown"}"`,
-              },
-            ],
+            tools,
+            tool_choice: "auto",
+            messages,
           }),
-          signal: AbortSignal.timeout(6000),
+          signal: AbortSignal.timeout(7000),
         });
 
-        if (groqRes.ok) {
-          const data = (await groqRes.json()) as { choices?: Array<{ message?: { content?: string } }> };
-          const raw = data.choices?.[0]?.message?.content || "";
-          const parsed = JSON.parse(raw) as Partial<VibeResult>;
+        let finalContent = "";
+        let researched = false;
+
+        if (firstRes.ok) {
+          const firstData = (await firstRes.json()) as { choices?: Array<{ message?: GroqMsg }> };
+          const msg = firstData.choices?.[0]?.message;
+          const toolCall = msg?.tool_calls?.[0];
+
+          if (toolCall && toolCall.function?.name === "search_song_history") {
+            let toolQuery = `${title} ${artist}`.trim();
+            try {
+              const args = JSON.parse(toolCall.function.arguments || "{}") as { query?: string };
+              if (args.query) toolQuery = args.query;
+            } catch {}
+
+            const history = await searchSongHistory(toolQuery);
+            researched = true;
+            console.log(`[vibe] search_song_history("${toolQuery}") -> ${history.length} chars`);
+
+            messages.push({
+              role: "assistant",
+              content: msg.content ?? null,
+              tool_calls: [toolCall],
+            });
+            messages.push({
+              role: "tool",
+              tool_call_id: toolCall.id,
+              content: history,
+            });
+
+            // Step 2: Groq concludes JSON using real song history + lyrics
+            const secondRes = await fetch(groqUrl, {
+              method: "POST",
+              headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+              body: JSON.stringify({
+                model: groqModel,
+                temperature: 0.35,
+                max_tokens: 560,
+                reasoning_effort: "low",
+                response_format: { type: "json_object" },
+                messages,
+              }),
+              signal: AbortSignal.timeout(7000),
+            });
+            if (secondRes.ok) {
+              const secondData = (await secondRes.json()) as { choices?: Array<{ message?: { content?: string } }> };
+              finalContent = secondData.choices?.[0]?.message?.content || "";
+            }
+          } else {
+            finalContent = msg?.content || "";
+          }
+        }
+
+        if (finalContent) {
+          const jsonMatch = finalContent.match(/\{[\s\S]*\}/);
+          const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : finalContent) as Partial<VibeResult>;
           const fb = fallbackVibe(title, artist);
           const moods = new Set<VibeMood>(["sad", "happy", "romantic", "chill", "energetic", "party"]);
           const gestures = new Set<VibeGesture>(["headbang", "bounce", "sway", "droop", "purr", "jump", "vibing", "sleep"]);
@@ -806,12 +996,19 @@ export async function handleRequest(req: Request): Promise<Response> {
             const n = Number(val);
             return Number.isFinite(n) ? Math.min(Math.max(n, min), max) : fallback;
           };
+          const isBrightHex = (hex: string) => {
+            if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return false;
+            const r = parseInt(hex.slice(1, 3), 16);
+            const g = parseInt(hex.slice(3, 5), 16);
+            const b = parseInt(hex.slice(5, 7), 16);
+            return 0.299 * r + 0.587 * g + 0.114 * b >= 110;
+          };
 
           const result: VibeResult = {
             mood,
             label: typeof parsed.label === "string" && parsed.label.trim() ? parsed.label.trim().slice(0, 20) : fb.label,
             reaction: typeof parsed.reaction === "string" && parsed.reaction.trim()
-              ? parsed.reaction.trim().slice(0, 48)
+              ? parsed.reaction.trim().slice(0, 96)
               : fb.reaction,
             gesture,
             eyes,
@@ -822,11 +1019,12 @@ export async function handleRequest(req: Request): Promise<Response> {
             headphones: typeof parsed.headphones === "boolean" ? parsed.headphones : true,
             scale: numInRange(parsed.scale, 0.88, 1.08, fb.scale),
             tempoMs: Math.round(numInRange(parsed.tempoMs, 380, 3000, fb.tempoMs)),
-            color: typeof parsed.color === "string" && /^#[0-9a-fA-F]{6}$/.test(parsed.color)
+            color: typeof parsed.color === "string" && isBrightHex(parsed.color)
               ? parsed.color
               : fb.color,
             source: "groq",
           };
+          console.log(`[vibe] concluded("${title}") researched=${researched} mood=${result.mood} label="${result.label}" gesture=${result.gesture}`);
           vibeCache.set(cacheKey, result);
           return json(result);
         }

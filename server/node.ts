@@ -73,6 +73,8 @@ function writeResponse(res: ServerResponse, response: Response, method: string):
 function shouldHandleDirectly(urlPath: string): boolean {
   return (
     urlPath.startsWith("/api/") ||
+    urlPath === "/some" ||
+    urlPath === "/some/" ||
     urlPath === "/sw.js" ||
     urlPath === "/maintenance" ||
     urlPath === "/maintenance.html" ||
