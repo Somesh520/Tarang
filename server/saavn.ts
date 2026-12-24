@@ -23,6 +23,7 @@ type CachedSaavnSong = {
 };
 
 const songCache = new TtlCache<CachedSaavnSong>(1500);
+const relatedCache = new TtlCache<Track[]>(300);
 const saavnToYtCache = new TtlCache<string>(1500);
 const saavnToYtInflight = new Map<string, Promise<string>>();
 const modulesCache = new TtlCache<{
@@ -240,20 +241,28 @@ export async function saavnResolveStream(
 }
 
 export async function saavnRelated(id: string, limit = 20): Promise<Track[]> {
+  const cacheKey = `${id}:${limit}`;
+  const cached = relatedCache.get(cacheKey);
+  if (cached && cached.length > 0) return cached;
+
   const rawId = stripSaavnPrefix(id);
-  const details = await saavnSongDetails(id).catch(() => null);
   const tracks: Track[] = [];
   const seen = new Set<string>([`jsv_${rawId}`]);
 
-  try {
-    const station = await saavnCall(
+  // Run song details lookup and entity station creation in parallel to cut round-trips in half
+  const [details, station] = await Promise.all([
+    saavnSongDetails(id).catch(() => null),
+    saavnCall(
       "webradio.createEntityStation",
       {
         entity_id: JSON.stringify([rawId]),
         entity_type: "queue",
       },
       "android",
-    );
+    ).catch(() => null),
+  ]);
+
+  try {
     if (station?.stationid) {
       const radio = await saavnCall(
         "webradio.getSong",
@@ -270,7 +279,10 @@ export async function saavnRelated(id: string, limit = 20): Promise<Track[]> {
         if (!norm || seen.has(norm.track.id)) continue;
         seen.add(norm.track.id);
         tracks.push(norm.track);
-        if (tracks.length >= limit) return tracks;
+        if (tracks.length >= limit) {
+          relatedCache.set(cacheKey, tracks, 10 * 60_000);
+          return tracks;
+        }
       }
     }
   } catch {
@@ -290,6 +302,9 @@ export async function saavnRelated(id: string, limit = 20): Promise<Track[]> {
     }
   }
 
+  if (tracks.length > 0) {
+    relatedCache.set(cacheKey, tracks, 10 * 60_000);
+  }
   return tracks;
 }
 
