@@ -830,20 +830,20 @@ button.tag:hover{border-color:rgba(217,255,75,.45);color:var(--accent)}
 .ly-line[data-dist="4"]{opacity:.22;filter:blur(1.1px);transform:scale(.955)}
 .ly-line.past{color:rgba(255,255,255,.22)}
 .ly-line.active{
-  color:#fff;font-size:22px;font-weight:700;letter-spacing:-.022em;
+  color:var(--accent);font-size:22px;font-weight:700;letter-spacing:-.022em;
   opacity:1;filter:none;transform:scale(1.03);
-  text-shadow:0 2px 24px rgba(255,255,255,.16);
+  text-shadow:0 0 18px rgba(217,255,75,.34);
 }
 .ly-w{
   display:inline-block;margin-right:.28em;
-  transition:color .16s cubic-bezier(.22,1,.36,1),text-shadow .22s ease,transform .24s cubic-bezier(.22,1,.36,1),opacity .16s ease;
+  transition:color .16s cubic-bezier(.22,1,.36,1),text-shadow .22s ease,opacity .16s ease;
 }
 .ly-w:last-child{margin-right:0}
-.ly-line.active .ly-w{color:rgba(255,255,255,.46)}
-.ly-line.active .ly-w.on{color:var(--accent);opacity:.92;text-shadow:0 0 16px rgba(217,255,75,.34)}
+.ly-line.active .ly-w,
+.ly-line.active .ly-w.on,
 .ly-line.active .ly-w.now{
-  color:#fff;opacity:1;transform:translateY(-2px) scale(1.02);
-  text-shadow:0 0 24px rgba(217,255,75,.72),0 0 8px rgba(255,255,255,.6);
+  color:var(--accent);opacity:1;transform:none;
+  text-shadow:0 0 18px rgba(217,255,75,.34);
 }
 .ly-line.plain{
   cursor:default;color:rgba(244,245,242,.88);font-size:17px;font-weight:500;
@@ -1013,7 +1013,7 @@ button.tag:hover{border-color:rgba(217,255,75,.45);color:var(--accent)}
 }
 .stage .ly-line{font-size:21px;line-height:1.45;padding:10px 12px;color:rgba(255,255,255,.4)}
 .stage .ly-line.past{color:rgba(255,255,255,.22)}
-.stage .ly-line.active{font-size:28px;font-weight:700;letter-spacing:-.024em;color:#fff}
+.stage .ly-line.active{font-size:28px;font-weight:700;letter-spacing:-.024em;color:var(--accent)}
 .stage .ly-line.plain{font-size:20px;line-height:1.56;color:rgba(244,245,242,.9)}
 .stage .ly-note{color:rgba(255,255,255,.32)}
 .stage .lyrics-body.lyric-empty{
