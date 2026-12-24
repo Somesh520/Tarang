@@ -33,6 +33,29 @@ import { audioHeadCacheStats, headAudio, parseQuality, prewarmTrackHead, streamA
 
 const HOME_CACHE_TTL_MS = 5 * 60_000;
 const PREWARM_LIMIT = 8;
+
+type VibeMood = "sad" | "happy" | "romantic" | "chill" | "energetic" | "party";
+type VibeGesture = "headbang" | "bounce" | "sway" | "droop" | "purr" | "jump" | "vibing" | "sleep";
+type VibeEyes = "heart" | "sparkle" | "happy" | "cry" | "chill" | "closed" | "wide";
+type VibeMouth = "smile" | "sing" | "frown" | "smirk" | "ooh" | "sleep";
+
+type VibeResult = {
+  mood: VibeMood;
+  label: string;
+  reaction: string;
+  gesture: VibeGesture;
+  eyes: VibeEyes;
+  mouth: VibeMouth;
+  emojis: string[];
+  blush: number;
+  earTilt: number;
+  headphones: boolean;
+  scale: number;
+  tempoMs: number;
+  color: string;
+  source: "groq" | "local";
+};
+const vibeCache = new Map<string, VibeResult>();
 const PREWARM_GAP_MS = 2_500;
 type HomePayload = { country: string; countryName: string; shelves: Array<{ key: string; title: string; query: string; tracks: Track[] }> };
 const homeCache = new Map<string, { payload: HomePayload; expiresAt: number }>();
@@ -596,6 +619,224 @@ export async function handleRequest(req: Request): Promise<Response> {
           source: resolved.source,
         },
       });
+    }
+
+    if (path === "/api/vibe") {
+      const limited = checkRateLimit("vibe", clientIp(req), 40, 60_000);
+      if (limited) return limited;
+      const title = (url.searchParams.get("title") || "").trim().slice(0, 200);
+      const artist = (url.searchParams.get("artist") || "").trim().slice(0, 160);
+      if (!title) return fail("BAD_TITLE", "Song title is required.");
+
+      const cacheKey = `${title.toLowerCase()}::${artist.toLowerCase()}`;
+      const existing = vibeCache.get(cacheKey);
+      if (existing) return json(existing);
+
+      const fallbackVibe = (t: string, a: string): VibeResult => {
+        const hay = `${t} ${a}`.toLowerCase();
+        if (/\b(sad|dard|bewafa|rona|tanhai|alvida|broken|heartbreak|cry|tears|judai|yaad|alone|pain|gham|afsos)\b/.test(hay)) {
+          return {
+            mood: "sad",
+            label: "Sad",
+            reaction: "feeling the feels…",
+            gesture: "droop",
+            eyes: "cry",
+            mouth: "frown",
+            emojis: ["💧", "💔", "🌧️"],
+            blush: 0.14,
+            earTilt: -20,
+            headphones: true,
+            scale: 0.94,
+            tempoMs: 2600,
+            color: "#60a5fa",
+            source: "local",
+          };
+        }
+        if (/\b(love|ishq|pyar|dil|romantic|tere|mera|sanam|mohabbat|jaan|rabba|humsafar|saiyaara)\b/.test(hay)) {
+          return {
+            mood: "romantic",
+            label: "Romantic",
+            reaction: "heart is melting~",
+            gesture: "sway",
+            eyes: "heart",
+            mouth: "smile",
+            emojis: ["💗", "✨", "💞"],
+            blush: 0.62,
+            earTilt: 4,
+            headphones: true,
+            scale: 1,
+            tempoMs: 1800,
+            color: "#fb7185",
+            source: "local",
+          };
+        }
+        if (/\b(party|dj|dance|club|bass|banger|hype|remix|drop|patiala|bhangra|lit|fire|nachna)\b/.test(hay)) {
+          return {
+            mood: "party",
+            label: "Party",
+            reaction: "full volume vibe!",
+            gesture: "headbang",
+            eyes: "sparkle",
+            mouth: "sing",
+            emojis: ["🔥", "⚡", "🎵"],
+            blush: 0.42,
+            earTilt: 10,
+            headphones: true,
+            scale: 1.05,
+            tempoMs: 460,
+            color: "#d9ff4b",
+            source: "local",
+          };
+        }
+        if (/\b(lofi|lo-fi|chill|rain|sleep|night|slowed|reverb|acoustic|unplugged|calm)\b/.test(hay)) {
+          return {
+            mood: "chill",
+            label: "Chill",
+            reaction: "floating softly…",
+            gesture: "purr",
+            eyes: "chill",
+            mouth: "smile",
+            emojis: ["🌙", "☁️", "♪"],
+            blush: 0.3,
+            earTilt: -4,
+            headphones: true,
+            scale: 0.98,
+            tempoMs: 2400,
+            color: "#a78bfa",
+            source: "local",
+          };
+        }
+        if (/\b(bhajan|aarti|mantra|devotional|shiva|krishna|ram|hanuman|allah|waheguru)\b/.test(hay)) {
+          return {
+            mood: "chill",
+            label: "Peaceful",
+            reaction: "pure calm energy",
+            gesture: "purr",
+            eyes: "closed",
+            mouth: "smile",
+            emojis: ["🙏", "✨", "🪔"],
+            blush: 0.28,
+            earTilt: -6,
+            headphones: false,
+            scale: 0.98,
+            tempoMs: 2400,
+            color: "#fbbf24",
+            source: "local",
+          };
+        }
+        return {
+          mood: "happy",
+          label: "Vibing",
+          reaction: "head-bobbing along!",
+          gesture: "vibing",
+          eyes: "happy",
+          mouth: "smile",
+          emojis: ["♪", "✨", "♫"],
+          blush: 0.36,
+          earTilt: 6,
+          headphones: true,
+          scale: 1,
+          tempoMs: 780,
+          color: "#d9ff4b",
+          source: "local",
+        };
+      };
+
+      const apiKey = (process.env.GROQ_API_KEY || "").trim();
+      if (!apiKey) {
+        const res = fallbackVibe(title, artist);
+        vibeCache.set(cacheKey, res);
+        return json(res);
+      }
+
+      try {
+        const groqRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: process.env.GROQ_MODEL || "openai/gpt-oss-20b",
+            temperature: 0.4,
+            max_tokens: 520,
+            reasoning_effort: "low",
+            response_format: { type: "json_object" },
+            messages: [
+              {
+                role: "system",
+                content:
+                  'You direct a cute animated SVG orange cat pet reacting to a song (Hindi, Punjabi, English, etc.). Respond ONLY with compact JSON:\n{"mood":"sad|happy|romantic|chill|energetic|party","label":"1-2 words","reaction":"cute 3-5 word cat feeling","gesture":"headbang|bounce|sway|droop|purr|jump|vibing|sleep","eyes":"heart|sparkle|happy|cry|chill|closed|wide","mouth":"smile|sing|frown|smirk|ooh|sleep","emojis":["e1","e2"],"blush":0.0-0.8,"earTilt":-22 to 14,"headphones":true|false,"scale":0.92-1.06,"tempoMs":380-2800,"color":"#hex"}\nPick emojis, gesture, eyes, mouth, earTilt, blush, tempoMs, and color specifically matching this exact song\'s vibe (e.g. sad: droop+cry+frown+earTilt -20+#60a5fa; love: sway+heart+smile+earTilt 4+#fb7185; party/hype: headbang/jump+sparkle/wide+sing+earTilt 10+#d9ff4b+fast tempoMs; chill/lofi: purr+chill+smile+#a78bfa; devotional: purr+closed+smile+headphones false+#fbbf24). Keep emojis to 2 expressive emojis.',
+              },
+              {
+                role: "user",
+                content: `Song: "${title}" by "${artist || "Unknown"}"`,
+              },
+            ],
+          }),
+          signal: AbortSignal.timeout(6000),
+        });
+
+        if (groqRes.ok) {
+          const data = (await groqRes.json()) as { choices?: Array<{ message?: { content?: string } }> };
+          const raw = data.choices?.[0]?.message?.content || "";
+          const parsed = JSON.parse(raw) as Partial<VibeResult>;
+          const fb = fallbackVibe(title, artist);
+          const moods = new Set<VibeMood>(["sad", "happy", "romantic", "chill", "energetic", "party"]);
+          const gestures = new Set<VibeGesture>(["headbang", "bounce", "sway", "droop", "purr", "jump", "vibing", "sleep"]);
+          const eyesSet = new Set<VibeEyes>(["heart", "sparkle", "happy", "cry", "chill", "closed", "wide"]);
+          const mouths = new Set<VibeMouth>(["smile", "sing", "frown", "smirk", "ooh", "sleep"]);
+
+          const mood = typeof parsed.mood === "string" && moods.has(parsed.mood.toLowerCase() as VibeMood)
+            ? (parsed.mood.toLowerCase() as VibeMood)
+            : fb.mood;
+          const gesture = typeof parsed.gesture === "string" && gestures.has(parsed.gesture.toLowerCase() as VibeGesture)
+            ? (parsed.gesture.toLowerCase() as VibeGesture)
+            : fb.gesture;
+          const eyes = typeof parsed.eyes === "string" && eyesSet.has(parsed.eyes.toLowerCase() as VibeEyes)
+            ? (parsed.eyes.toLowerCase() as VibeEyes)
+            : fb.eyes;
+          const mouth = typeof parsed.mouth === "string" && mouths.has(parsed.mouth.toLowerCase() as VibeMouth)
+            ? (parsed.mouth.toLowerCase() as VibeMouth)
+            : fb.mouth;
+          const emojis = Array.isArray(parsed.emojis)
+            ? parsed.emojis.filter((e): e is string => typeof e === "string" && e.trim().length > 0).map((e) => e.trim().slice(0, 8)).slice(0, 3)
+            : [];
+          const numInRange = (val: unknown, min: number, max: number, fallback: number) => {
+            const n = Number(val);
+            return Number.isFinite(n) ? Math.min(Math.max(n, min), max) : fallback;
+          };
+
+          const result: VibeResult = {
+            mood,
+            label: typeof parsed.label === "string" && parsed.label.trim() ? parsed.label.trim().slice(0, 20) : fb.label,
+            reaction: typeof parsed.reaction === "string" && parsed.reaction.trim()
+              ? parsed.reaction.trim().slice(0, 48)
+              : fb.reaction,
+            gesture,
+            eyes,
+            mouth,
+            emojis: emojis.length ? emojis : fb.emojis,
+            blush: numInRange(parsed.blush, 0, 0.85, fb.blush),
+            earTilt: numInRange(parsed.earTilt, -24, 16, fb.earTilt),
+            headphones: typeof parsed.headphones === "boolean" ? parsed.headphones : true,
+            scale: numInRange(parsed.scale, 0.88, 1.08, fb.scale),
+            tempoMs: Math.round(numInRange(parsed.tempoMs, 380, 3000, fb.tempoMs)),
+            color: typeof parsed.color === "string" && /^#[0-9a-fA-F]{6}$/.test(parsed.color)
+              ? parsed.color
+              : fb.color,
+            source: "groq",
+          };
+          vibeCache.set(cacheKey, result);
+          return json(result);
+        }
+      } catch {
+        /* fall through to hardcoded fallback */
+      }
+
+      const res = fallbackVibe(title, artist);
+      vibeCache.set(cacheKey, res);
+      return json(res);
     }
 
     if (path === "/api/lyrics") {
