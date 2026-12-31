@@ -688,7 +688,7 @@ function buildOptions(
     out.push(toPublicOption(opt));
   });
 
-  // Mark fallback best if nothing else was flagged
+    // Mark fallback best if nothing else was flagged
   if (out.length > 0 && !out.some((o) => o.best)) {
     out[0].best = true;
   }
@@ -932,6 +932,239 @@ function streamTempFileResponse(filePath: string, mime: string, filename: string
   });
 }
 
+const JOB_TTL_MS = 3 * 60_000;
+const MAX_ACTIVE_FFMPEG_JOBS = 1;
+
+type PrepareJob = {
+  id: string;
+  key: string;
+  status: "pending" | "ready" | "error";
+  createdAt: number;
+  expiresAt: number;
+  filePath?: string;
+  mime: string;
+  filename: string;
+  size?: number;
+  error?: string;
+};
+
+const jobs = new Map<string, PrepareJob>();
+const jobKeyToId = new Map<string, string>();
+let activeFfmpegJobs = 0;
+
+function cleanupExpiredJobs(): void {
+  const now = Date.now();
+  for (const [id, job] of jobs) {
+    if (job.status === "pending") continue;
+    if (job.expiresAt <= now) {
+      jobs.delete(id);
+      if (jobKeyToId.get(job.key) === id) jobKeyToId.delete(job.key);
+      if (job.filePath) void unlink(job.filePath).catch(() => {});
+    }
+  }
+}
+
+function buildFfmpegArgs(opt: InternalOption, outPath: string): string[] {
+  if (opt.mode === "merge") {
+    if (!opt.videoUrl || !opt.audioUrl || !isAllowedInstagramCdnUrl(opt.videoUrl) || !isAllowedInstagramCdnUrl(opt.audioUrl)) {
+      throw new InstagramError("BAD_SOURCE", "Invalid upstream video/audio URL.", 400);
+    }
+    const copyVideo = isH264Codec(opt.videoCodec);
+    const copyAudio = isAacLcCodec(opt.audioCodec);
+    return [
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      ...headerArgsForFfmpeg(opt.videoHeaders),
+      "-i",
+      opt.videoUrl,
+      ...headerArgsForFfmpeg(opt.audioHeaders),
+      "-i",
+      opt.audioUrl,
+      "-map",
+      "0:v:0",
+      "-map",
+      "1:a:0",
+      // Use superfast + crf 23 + 2 threads for compact MP4 size and fast ARM encodes inside the async job flow.
+      ...(copyVideo
+        ? ["-c:v", "copy"]
+        : ["-c:v", "libx264", "-preset", "superfast", "-crf", "23", "-pix_fmt", "yuv420p", "-threads", "2"]),
+      ...(copyAudio ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "128k"]),
+      "-shortest",
+      "-movflags",
+      "+faststart",
+      outPath,
+    ];
+  }
+  if (!opt.url || !isAllowedInstagramCdnUrl(opt.url)) {
+    throw new InstagramError("BAD_SOURCE", "Invalid upstream audio URL.", 400);
+  }
+  return [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    ...headerArgsForFfmpeg(opt.headers),
+    "-i",
+    opt.url,
+    "-vn",
+    "-c:a",
+    "libmp3lame",
+    "-b:a",
+    "192k",
+    outPath,
+  ];
+}
+
+export function prepareInstagramJob(token: string, optionId: string): {
+  status: "pending" | "ready";
+  jobId?: string;
+  downloadUrl?: string;
+  size?: number;
+} {
+  cleanupExpiredSessions();
+  cleanupExpiredJobs();
+  const sess = sessions.get(token);
+  if (!sess) {
+    throw new InstagramError("EXPIRED", "Download link expired. Please fetch the reel link again.", 404);
+  }
+  const opt = sess.options.get(optionId);
+  if (!opt) {
+    throw new InstagramError("BAD_FORMAT", "Selected download quality option was not found.", 404);
+  }
+  if (opt.mode === "direct") {
+    return {
+      status: "ready",
+      downloadUrl: `/api/instagram/download?token=${encodeURIComponent(token)}&format=${encodeURIComponent(optionId)}`,
+    };
+  }
+
+  const key = `${token}:${optionId}`;
+  const existingId = jobKeyToId.get(key);
+  if (existingId) {
+    const existing = jobs.get(existingId);
+    if (existing && existing.status === "pending") {
+      return { status: "pending", jobId: existing.id };
+    }
+    if (existing && existing.status === "ready" && existing.filePath && existsSync(existing.filePath)) {
+      return {
+        status: "ready",
+        jobId: existing.id,
+        downloadUrl: `/api/instagram/file?job=${encodeURIComponent(existing.id)}`,
+        size: existing.size,
+      };
+    }
+  }
+
+  const ffmpeg = FFMPEG_BIN();
+  if (!ffmpeg) {
+    throw new InstagramError("FFMPEG_MISSING", "ffmpeg is required for merged HD / MP3 downloads on this server.", 503);
+  }
+  if (activeFfmpegJobs >= MAX_ACTIVE_FFMPEG_JOBS) {
+    throw new InstagramError(
+      "SERVER_BUSY",
+      "Server is converting another HD reel right now. Try Fast Direct (720p H.264) or retry in a few seconds.",
+      429,
+    );
+  }
+
+  const jobId = randomBytes(10).toString("base64url");
+  const stamp = `${Date.now()}_${randomBytes(5).toString("hex")}`;
+  const outPath = join(tmpdir(), `tarang_ig_${stamp}.${opt.ext}`);
+  const args = buildFfmpegArgs(opt, outPath);
+
+  const job: PrepareJob = {
+    id: jobId,
+    key,
+    status: "pending",
+    createdAt: Date.now(),
+    expiresAt: Date.now() + JOB_TTL_MS,
+    mime: opt.mime,
+    filename: opt.filename,
+  };
+  jobs.set(jobId, job);
+  jobKeyToId.set(key, jobId);
+  activeFfmpegJobs += 1;
+
+  void runCommand(ffmpeg, args, FFMPEG_TIMEOUT_MS)
+    .then((res) => {
+      if (res.code !== 0 || !existsSync(outPath)) {
+        void unlink(outPath).catch(() => {});
+        job.status = "error";
+        job.error = res.stderr.includes("timed out")
+          ? "HD conversion timed out on server. Please use Fast Direct (720p H.264)."
+          : "Could not convert this HD download. Please use Fast Direct (720p H.264).";
+        job.expiresAt = Date.now() + 60_000;
+        return;
+      }
+      const size = statSync(outPath).size;
+      if (size <= 0 || size > MAX_DOWNLOAD_BYTES) {
+        void unlink(outPath).catch(() => {});
+        job.status = "error";
+        job.error = size > MAX_DOWNLOAD_BYTES ? "This file exceeds the 150 MB server limit." : "Converted file was empty.";
+        job.expiresAt = Date.now() + 60_000;
+        return;
+      }
+      job.filePath = outPath;
+      job.size = size;
+      job.status = "ready";
+      job.expiresAt = Date.now() + JOB_TTL_MS;
+    })
+    .catch(() => {
+      void unlink(outPath).catch(() => {});
+      job.status = "error";
+      job.error = "Could not process this download. Please try Fast Direct.";
+      job.expiresAt = Date.now() + 60_000;
+    })
+    .finally(() => {
+      activeFfmpegJobs = Math.max(0, activeFfmpegJobs - 1);
+    });
+
+  return { status: "pending", jobId };
+}
+
+export function getInstagramJobStatus(jobId: string): {
+  jobId: string;
+  status: "pending" | "ready" | "error";
+  downloadUrl?: string;
+  size?: number;
+  error?: string;
+  elapsedSec: number;
+} {
+  cleanupExpiredJobs();
+  const job = jobs.get(jobId);
+  if (!job) {
+    throw new InstagramError("EXPIRED", "Conversion job expired. Please try again.", 404);
+  }
+  const elapsedSec = Math.max(0, Math.round((Date.now() - job.createdAt) / 1000));
+  if (job.status === "ready") {
+    return {
+      jobId: job.id,
+      status: "ready",
+      downloadUrl: `/api/instagram/file?job=${encodeURIComponent(job.id)}`,
+      size: job.size,
+      elapsedSec,
+    };
+  }
+  if (job.status === "error") {
+    return { jobId: job.id, status: "error", error: job.error || "Conversion failed.", elapsedSec };
+  }
+  return { jobId: job.id, status: "pending", elapsedSec };
+}
+
+export function downloadInstagramJobFile(jobId: string): Response {
+  cleanupExpiredJobs();
+  const job = jobs.get(jobId);
+  if (!job || job.status !== "ready" || !job.filePath || !existsSync(job.filePath)) {
+    throw new InstagramError("EXPIRED", "Converted file expired or was already downloaded. Please try again.", 404);
+  }
+  const filePath = job.filePath;
+  jobs.delete(jobId);
+  if (jobKeyToId.get(job.key) === jobId) jobKeyToId.delete(job.key);
+  return streamTempFileResponse(filePath, job.mime, job.filename);
+}
+
 export async function downloadInstagramOption(token: string, optionId: string): Promise<Response> {
   cleanupExpiredSessions();
   const sess = sessions.get(token);
@@ -977,58 +1210,7 @@ export async function downloadInstagramOption(token: string, optionId: string): 
 
   const stamp = `${Date.now()}_${randomBytes(6).toString("hex")}`;
   const outPath = join(tmpdir(), `tarang_ig_${stamp}.${opt.ext}`);
-
-  let args: string[];
-  if (opt.mode === "merge") {
-    if (!opt.videoUrl || !opt.audioUrl || !isAllowedInstagramCdnUrl(opt.videoUrl) || !isAllowedInstagramCdnUrl(opt.audioUrl)) {
-      throw new InstagramError("BAD_SOURCE", "Invalid upstream video/audio URL.", 400);
-    }
-    const copyVideo = isH264Codec(opt.videoCodec);
-    const copyAudio = isAacLcCodec(opt.audioCodec);
-    args = [
-      "-y",
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      ...headerArgsForFfmpeg(opt.videoHeaders),
-      "-i",
-      opt.videoUrl,
-      ...headerArgsForFfmpeg(opt.audioHeaders),
-      "-i",
-      opt.audioUrl,
-      "-map",
-      "0:v:0",
-      "-map",
-      "1:a:0",
-      ...(copyVideo
-        ? ["-c:v", "copy"]
-        : ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-threads", "2"]),
-      ...(copyAudio ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "128k"]),
-      "-shortest",
-      "-movflags",
-      "+faststart",
-      outPath,
-    ];
-  } else {
-    if (!opt.url || !isAllowedInstagramCdnUrl(opt.url)) {
-      throw new InstagramError("BAD_SOURCE", "Invalid upstream audio URL.", 400);
-    }
-    args = [
-      "-y",
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      ...headerArgsForFfmpeg(opt.headers),
-      "-i",
-      opt.url,
-      "-vn",
-      "-c:a",
-      "libmp3lame",
-      "-b:a",
-      "192k",
-      outPath,
-    ];
-  }
+  const args = buildFfmpegArgs(opt, outPath);
 
   const res = await runCommand(ffmpeg, args, FFMPEG_TIMEOUT_MS);
   if (res.code !== 0 || !existsSync(outPath)) {
