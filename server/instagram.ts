@@ -507,6 +507,9 @@ function buildOptions(
   const out: InstagramOption[] = [];
   const bestVideo = videoOnly[0] ?? null;
   const bestAudio = audioOnly[0] ?? null;
+  // Many Instagram reels omit a separate DASH audio track and only include audio inside progressive muxed MP4 ("1"/"2"/"3").
+  // Fall back to muxed[0] as the audio source so EVERY HD resolution still gets merged with audio!
+  const audioSource = bestAudio ?? muxed[0] ?? null;
 
   const canDeliverUniversal = (v?: YtDlpFormat | null) =>
     Boolean(v && (isH264Codec(v.vcodec) || ALLOW_VIDEO_TRANSCODE));
@@ -517,11 +520,12 @@ function buildOptions(
     muxed.length > 0 && Boolean(bestVideo && !canDeliverUniversal(bestVideo));
 
   const pushMergedOption = (v: YtDlpFormat, id: string, isPrimary: boolean, tierSuffix = "") => {
-    if (!bestAudio) return;
+    if (!audioSource) return;
     const w = Number(v.width || 0);
     const h = Number(v.height || 0);
-    const totalEst = estimateFilesize(v, duration) + estimateFilesize(bestAudio, duration);
-    const bitrate = Math.round(Number(v.tbr || v.vbr || 0) + Number(bestAudio.abr || bestAudio.tbr || 0));
+    const totalEst = estimateFilesize(v, duration) + (bestAudio ? estimateFilesize(bestAudio, duration) : 0);
+    const audioBitrate = bestAudio ? Number(bestAudio.abr || bestAudio.tbr || 0) : 64;
+    const bitrate = Math.round(Number(v.tbr || v.vbr || 0) + audioBitrate);
     const vIsH264 = isH264Codec(v.vcodec);
     const vTag = shortVideoCodecLabel(v.vcodec) || "HD";
     const sublabel = vIsH264
@@ -544,12 +548,12 @@ function buildOptions(
       best: isPrimary && !preferMuxedAsBest ? true : undefined,
       mode: "merge",
       videoCodec: v.vcodec,
-      audioCodec: bestAudio.acodec,
+      audioCodec: bestAudio?.acodec || audioSource.acodec,
       filename: `${baseName}_${h || "hd"}p.mp4`,
       videoUrl: v.url,
-      audioUrl: bestAudio.url,
+      audioUrl: audioSource.url,
       videoHeaders: sanitizeHeaders(v.http_headers || entry.http_headers),
-      audioHeaders: sanitizeHeaders(bestAudio.http_headers || entry.http_headers),
+      audioHeaders: sanitizeHeaders(audioSource.http_headers || entry.http_headers),
     };
     optionMap.set(id, opt);
     out.push(toPublicOption(opt));
@@ -591,8 +595,8 @@ function buildOptions(
     pushMuxedOptions(true);
   }
 
-  // Merged DASH HD options — merge EVERY distinct HD/SD video tier WITH audio (H.264 + AAC on Railway/high-RAM hosts).
-  if (ffmpegAvailable && bestAudio && videoOnly.length > 0) {
+  // Merged DASH HD options — merge EVERY distinct HD/SD video tier WITH audio (using audioOnly or muxed[0] fallback).
+  if (ffmpegAvailable && audioSource && videoOnly.length > 0) {
     // Count tiers per resolution so duplicates get crisp labels (Ultra / High / Balanced / Saver).
     const resCounts = new Map<string, number>();
     for (const v of videoOnly) {
@@ -668,8 +672,8 @@ function buildOptions(
     out.push(toPublicOption(opt));
   }
 
-  // 4) Only expose video-only streams when audio merging is unavailable (no ffmpeg or silent reel).
-  if (!(ffmpegAvailable && bestAudio)) {
+  // 4) Only expose video-only streams when audio merging is truly unavailable (no ffmpeg and no audio source).
+  if (!(ffmpegAvailable && audioSource)) {
     videoOnly.slice(0, 4).forEach((f, idx) => {
       const w = Number(f.width || 0);
       const h = Number(f.height || 0);
@@ -1131,7 +1135,7 @@ function buildFfmpegArgs(opt: InternalOption, outPath: string): string[] {
       "-map",
       "0:v:0",
       "-map",
-      "1:a:0",
+      "1:a:0?",
       // On <=4 GiB tablets, stream-copy (-c copy) uses ~15 MB RAM instead of 500-800 MB libx264 (zero OOM/restart).
       // On >4 GiB hosts (Mac/server), transcode VP9/AV1 to universal H.264 + AAC.
       ...(copyVideo
