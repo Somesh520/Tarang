@@ -65,8 +65,10 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (request.method !== "GET" || url.origin !== self.location.origin) return;
 
-  // Audio streams: check cache first for offline playback
+  // Audio streams: bypass SW for prefetch requests so background pre-staging hits network directly;
+  // check offline cache first for normal playback.
   if (url.pathname === "/api/stream") {
+    if (url.searchParams.get("prefetch") === "1") return;
     const videoId = url.searchParams.get("id");
     if (!videoId) return;
     const cacheKey = `/offline-audio/${encodeURIComponent(videoId)}`;

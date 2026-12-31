@@ -43,8 +43,8 @@ export const HOME_QUICK = [
 const LAST_PLAYED_KEY = "tarang.last.v1";
 
 function buildSilentWavDataUri(): string {
-  // 44-byte WAV header + 160 bytes of 8-bit unsigned 0x80 PCM silence (20 ms @ 8 kHz)
-  const samples = 160;
+  // 44-byte WAV header + 4000 bytes of 8-bit unsigned 0x80 PCM silence (500 ms @ 8 kHz)
+  const samples = 4000;
   const buf = new ArrayBuffer(44 + samples);
   const view = new DataView(buf);
   const writeStr = (off: number, s: string) => {
@@ -365,12 +365,15 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
   const stagedTrackRef = useRef<{ slot: 0 | 1; trackId: string; blobUrl: string } | null>(null);
   const slotBlobUrlsRef = useRef<[string | null, string | null]>([null, null]);
   const prefetchStateRef = useRef<{ id: string; abort: AbortController } | null>(null);
+  const headPrewarmedIdRef = useRef<string | null>(null);
+  const blobFailedIdRef = useRef<string | null>(null);
   const keepaliveCtxRef = useRef<AudioContext | null>(null);
   const keepaliveAudioRef = useRef<HTMLAudioElement | null>(null);
   const keepaliveRunningRef = useRef(false);
   const transitioningAudioRef = useRef(false);
   const lastMediaPosUpdateRef = useRef(0);
   const upcomingTrackRef = useRef<Track | null>(null);
+  const readyRecRef = useRef<{ seedId: string; track: Track } | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const installPromptRef = useRef<any>(null);
@@ -1242,51 +1245,27 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
 
   const startAudioKeepalive = useCallback(() => {
     try {
-      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      let ctx = keepaliveCtxRef.current;
       let kaEl = keepaliveAudioRef.current;
 
       if (!kaEl) {
         kaEl = new Audio();
         kaEl.setAttribute("playsinline", "");
+        kaEl.setAttribute("x-webkit-airplay", "deny");
         kaEl.preload = "auto";
         kaEl.loop = true;
-        kaEl.volume = 0.25;
+        kaEl.volume = 0.01;
+        kaEl.src = buildSilentWavDataUri();
         keepaliveAudioRef.current = kaEl;
-      }
-
-      if (Ctx && (!ctx || ctx.state === "closed")) {
-        ctx = new Ctx();
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = "sine";
-        osc.frequency.value = 18;
-        // ~ -80 dB total with volume 0.25: completely inaudible, yet keeps Android MediaPlaybackService & network awake
-        gain.gain.value = 0.0004;
-        osc.connect(gain);
-        if (typeof ctx.createMediaStreamDestination === "function") {
-          const dest = ctx.createMediaStreamDestination();
-          gain.connect(dest);
-          kaEl.srcObject = dest.stream;
-        } else {
-          gain.connect(ctx.destination);
-          kaEl.src = buildSilentWavDataUri();
-        }
-        osc.start();
-        keepaliveCtxRef.current = ctx;
-      } else if (!Ctx && !kaEl.getAttribute("src")) {
+      } else if (!kaEl.getAttribute("src")) {
         kaEl.src = buildSilentWavDataUri();
       }
 
       keepaliveRunningRef.current = true;
-      if (ctx && ctx.state === "suspended") {
-        void ctx.resume().catch(() => {});
-      }
       if (kaEl.paused) {
         void kaEl.play().catch(() => {});
       }
     } catch {
-      /* ignore Web Audio restrictions */
+      /* ignore autoplay restrictions */
     }
   }, []);
 
@@ -1302,7 +1281,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const stageUpcomingOnStandby = useCallback((track: Track | null | undefined) => {
+  const stageUpcomingOnStandby = useCallback((track: Track | null | undefined, fullBlob = false) => {
     if (!track?.id) return;
     upcomingTrackRef.current = track;
     if (standbyUnlockingRef.current) return;
@@ -1310,37 +1289,76 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     if (!pool) return;
     const standbySlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
     const standby = pool[standbySlot];
-    if (
-      stagedTrackRef.current?.slot === standbySlot &&
-      stagedTrackRef.current?.trackId === track.id &&
-      !standby.error
-    ) {
+    const targetId = track.id;
+
+    // Already staged as a ready blob URL in memory
+    if (stagedTrackRef.current?.trackId === targetId && !standby.error) {
       return;
     }
-    if (prefetchStateRef.current?.id === track.id) {
+
+    // Stage 1 (immediately when current song starts): single lightweight HEAD prewarm of server RAM head.
+    // Tracked via headPrewarmedIdRef so timeupdate never spams repeated HEAD requests.
+    if (!fullBlob) {
+      if (headPrewarmedIdRef.current === targetId) return;
+      headPrewarmedIdRef.current = targetId;
+      fetch(`/api/stream?id=${encodeURIComponent(targetId)}&prefetch=1`, {
+        method: "HEAD",
+      }).catch(() => {
+        if (headPrewarmedIdRef.current === targetId) headPrewarmedIdRef.current = null;
+      });
+      return;
+    }
+
+    // Stage 2 (once current song crosses ~40% or <=60s left): download full next song into a blob URL
+    // so screen-off next-track transition plays straight from memory with zero network stall.
+    if (prefetchStateRef.current?.id === targetId || blobFailedIdRef.current === targetId) {
       return;
     }
     if (prefetchStateRef.current) {
       prefetchStateRef.current.abort.abort();
       prefetchStateRef.current = null;
     }
-    if (stagedTrackRef.current && stagedTrackRef.current.trackId !== track.id) {
+    if (stagedTrackRef.current && stagedTrackRef.current.trackId !== targetId) {
       URL.revokeObjectURL(stagedTrackRef.current.blobUrl);
       stagedTrackRef.current = null;
     }
 
     const ac = new AbortController();
-    const targetId = track.id;
     prefetchStateRef.current = { id: targetId, abort: ac };
 
-    // Warm the server's 256 KB RAM head cache without pulling a full 7+ MB blob over the tunnel.
-    // When playback switches to this track, <audio> streams it cleanly in ~9-second 206 chunks.
     fetch(`/api/stream?id=${encodeURIComponent(targetId)}&prefetch=1`, {
-      method: "HEAD",
       signal: ac.signal,
     })
+      .then(async (res) => {
+        if (!res.ok) {
+          blobFailedIdRef.current = targetId;
+          return;
+        }
+        const blob = await res.blob();
+        if (ac.signal.aborted || !blob.size) return;
+        const blobUrl = URL.createObjectURL(blob);
+        const curPool = audioPoolRef.current;
+        const curStandbySlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
+        if (!curPool || upcomingTrackRef.current?.id !== targetId) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
+        if (stagedTrackRef.current) {
+          URL.revokeObjectURL(stagedTrackRef.current.blobUrl);
+        }
+        stagedTrackRef.current = { slot: curStandbySlot, trackId: targetId, blobUrl };
+        // Only pre-load onto standby element while visible; when hidden we reuse the active unlocked element.
+        if (typeof document === "undefined" || !document.hidden) {
+          const standbyEl = curPool[curStandbySlot];
+          standbyEl.preload = "auto";
+          standbyEl.muted = storeRef.current.muted;
+          standbyEl.volume = storeRef.current.muted ? 0 : storeRef.current.volume;
+          standbyEl.src = blobUrl;
+          standbyEl.load();
+        }
+      })
       .catch(() => {
-        /* non-blocking prewarm */
+        if (!ac.signal.aborted) blobFailedIdRef.current = targetId;
       })
       .finally(() => {
         if (prefetchStateRef.current?.id === targetId) prefetchStateRef.current = null;
@@ -1393,6 +1411,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
     (seed: Track) => {
       const token = ++recTokenRef.current;
       recSeedIdRef.current = seed.id;
+      readyRecRef.current = null;
       const raced = Promise.race([
         findNextRecommendation(seed),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 10_000)),
@@ -1402,6 +1421,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           const fallback =
             track ?? memoryTracks().find((t) => t?.id && t.id !== seed.id) ?? null;
           if (token === recTokenRef.current && currentRef.current?.id === seed.id && fallback) {
+            readyRecRef.current = { seedId: seed.id, track: fallback };
             prewarmTrackOnServer(fallback);
             syncUpcomingQueue();
             return fallback;
@@ -1412,6 +1432,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         .catch(() => {
           const fallback = memoryTracks().find((t) => t?.id && t.id !== seed.id) ?? null;
           if (token === recTokenRef.current && currentRef.current?.id === seed.id && fallback) {
+            readyRecRef.current = { seedId: seed.id, track: fallback };
             prewarmTrackOnServer(fallback);
           }
           syncUpcomingQueue();
@@ -1485,6 +1506,9 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       const cleanTrack = { ...track, thumbnail: upgradeThumbnail(track.thumbnail) };
       currentRef.current = cleanTrack;
       upcomingTrackRef.current = null;
+      readyRecRef.current = null;
+      headPrewarmedIdRef.current = null;
+      blobFailedIdRef.current = null;
       setCurrent(cleanTrack);
       syncUpcomingQueue();
       setAudioQuality(null);
@@ -1542,7 +1566,7 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
 
       // Stop the outgoing song immediately so the previous track never keeps playing while the next track buffers.
       releasePrevSlot();
-      if (nextSlot === prevSlot && audio.getAttribute("src") && !audio.paused) {
+      if (nextSlot === prevSlot && audio.getAttribute("src") && !audio.paused && !audio.ended) {
         audio.pause();
       }
 
@@ -1568,6 +1592,12 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         }
         if (staged && staged.trackId === cleanTrack.id) {
           stagedTrackRef.current = null;
+          if (staged.slot !== nextSlot) {
+            const other = pool[staged.slot];
+            other.pause();
+            other.removeAttribute("src");
+            other.load();
+          }
           slotBlobUrlsRef.current[nextSlot] = staged.blobUrl;
           audio.src = staged.blobUrl;
         } else {
@@ -1628,6 +1658,8 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         void loadLyricsForTrack(cleanTrack);
       }
 
+      // Start preparing the upcoming track immediately alongside playback so it's ready even if the screen locks right away
+      stageNextForTrack();
       try {
         if (jamCuePaused) {
           endTransitionBridge();
@@ -1637,10 +1669,9 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
           setTimeout(() => {
             j.applyingRemote = false;
           }, 150);
-          stageNextForTrack();
         } else {
           startAudioKeepalive();
-          if (nextSlot === 0) unlockStandbyOnce();
+          if (nextSlot === 0 && !isHidden) unlockStandbyOnce();
           await audio.play();
           if (startTrackTokenRef.current !== playToken || currentRef.current?.id !== cleanTrack.id) return;
           void api<{ quality?: AudioQualityInfo | null }>(`/api/track?id=${encodeURIComponent(cleanTrack.id)}`)
@@ -1652,7 +1683,6 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
             .catch(() => {
               /* non-blocking quality lookup */
             });
-          stageNextForTrack();
           consecutiveErrorsRef.current = 0;
           taste.record("play", cleanTrack);
           sessionRef.current = { track: cleanTrack, startedAt: Date.now() };
@@ -1676,12 +1706,11 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
             try {
               await new Promise((r) => setTimeout(r, waitMs));
               if (startTrackTokenRef.current !== playToken || currentRef.current?.id !== cleanTrack.id) break;
-              if (audio.error) {
+              if (audio.error || audio.src.startsWith("blob:")) {
                 audio.src = `/api/stream?id=${encodeURIComponent(cleanTrack.id)}`;
               }
               await audio.play();
               if (startTrackTokenRef.current !== playToken || currentRef.current?.id !== cleanTrack.id) break;
-              stageNextForTrack();
               consecutiveErrorsRef.current = 0;
               playedAfterRetry = true;
               break;
@@ -1777,6 +1806,15 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         // Queue finished: switch cleanly into dynamic recommendations instead of looping back to track 0
         activeListRef.current = null;
         queueRef.current = [];
+      }
+
+      // Fast synchronous path: if the next recommendation was already resolved, start it with zero await gap
+      // so mobile browsers preserve the ended-event playback continuation when the screen is off.
+      if (readyRecRef.current?.seedId === seed.id && readyRecRef.current.track) {
+        const ready = readyRecRef.current.track;
+        readyRecRef.current = null;
+        await startTrack(ready, true);
+        return;
       }
 
       advancingRef.current = true;
@@ -2295,8 +2333,18 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
         setCurrentTime(cur);
         setDuration(dur);
         if (currentRef.current && el.getAttribute("src") && !el.paused) {
-          if (cur >= 2 && upcomingTrackRef.current && stagedTrackRef.current?.trackId !== upcomingTrackRef.current.id) {
-            stageUpcomingOnStandby(upcomingTrackRef.current);
+          const upcoming = upcomingTrackRef.current;
+          if (upcoming && stagedTrackRef.current?.trackId !== upcoming.id) {
+            // Warm server RAM head early (runs once per track).
+            if (cur >= 2 && headPrewarmedIdRef.current !== upcoming.id) {
+              stageUpcomingOnStandby(upcoming, false);
+            }
+            // Pull next song into an in-memory blob once we're past 40% or within 60s of the end,
+            // so screen-off transitions play straight from RAM with zero network stall.
+            const nearEnd = dur > 0 && (cur / dur >= 0.4 || dur - cur <= 60);
+            if (nearEnd && prefetchStateRef.current?.id !== upcoming.id && blobFailedIdRef.current !== upcoming.id) {
+              stageUpcomingOnStandby(upcoming, true);
+            }
           }
           const now = Date.now();
           if (now - lastMediaPosUpdateRef.current >= 2500) {
@@ -2501,7 +2549,24 @@ export function TarangProvider({ children }: { children: React.ReactNode }) {
       };
     });
 
+    const onVisibilityForPrefetch = () => {
+      if (document.visibilityState !== "hidden") return;
+      const active = audioRef.current;
+      const upcoming = upcomingTrackRef.current;
+      if (!active || active.paused || active.ended || !upcoming?.id) return;
+      if (
+        stagedTrackRef.current?.trackId !== upcoming.id &&
+        prefetchStateRef.current?.id !== upcoming.id &&
+        blobFailedIdRef.current !== upcoming.id
+      ) {
+        // Trigger full-blob prefetch immediately during the mobile OS background grace window
+        stageUpcomingOnStandby(upcoming, true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityForPrefetch);
+
     return () => {
+      document.removeEventListener("visibilitychange", onVisibilityForPrefetch);
       endTransitionBridge();
       pauseAudioKeepalive();
       if (keepaliveAudioRef.current) {
