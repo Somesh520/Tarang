@@ -797,6 +797,29 @@ export async function fetchInstagramInfo(rawUrl: string): Promise<InstagramInfoR
     const title = caption.split(/\r?\n/)[0]?.slice(0, 80) || `Instagram ${parsed.kind === "reel" ? "Reel" : "Video"}`;
     const baseName = sanitizeFilenameBase(`${uploader}_${parsed.code}`, `tarang_ig_${parsed.code}`);
     const ffmpegAvailable = Boolean(FFMPEG_BIN());
+    console.log(
+      "[ig-formats]",
+      parsed.code,
+      `ffmpeg=${ffmpegAvailable}`,
+      JSON.stringify(
+        (entry.formats || []).map((f) => {
+          let host = "";
+          try {
+            host = new URL(f?.url || "").hostname;
+          } catch {}
+          return {
+            id: f?.format_id,
+            ext: f?.ext,
+            w: f?.width,
+            h: f?.height,
+            vc: f?.vcodec,
+            ac: f?.acodec,
+            host,
+            ok: isAllowedInstagramCdnUrl(f?.url),
+          };
+        }),
+      ),
+    );
 
     // Enrich progressive MP4 formats when yt-dlp omits width/height/codec (Instagram IDs "1", "2", "3").
     if (Array.isArray(entry.formats)) {
