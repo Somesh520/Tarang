@@ -31,6 +31,7 @@ import {
 import { fetchLyrics, findSongsByLyric } from "./lyrics.ts";
 import { audioHeadCacheStats, headAudio, parseQuality, prewarmTrackHead, streamAudio } from "./stream.ts";
 import { getAnalyticsSummary, recordAnalyticsPlay, renderSomeDashboardHtml } from "./analytics.ts";
+import { downloadInstagramOption, fetchInstagramInfo, InstagramError, proxyInstagramThumbnail } from "./instagram.ts";
 
 const HOME_CACHE_TTL_MS = 5 * 60_000;
 const PREWARM_LIMIT = 8;
@@ -381,6 +382,50 @@ export async function handleRequest(req: Request): Promise<Response> {
         idleSec: Math.max(0, Math.floor((now - (u.lastSeen || now)) / 1000)),
       }));
       return json(getAnalyticsSummary(snap.activeVisitors, liveListeners));
+    }
+
+    if (path === "/api/instagram/info") {
+      if (req.method !== "POST" && req.method !== "GET") {
+        return fail("METHOD_NOT_ALLOWED", "Use POST or GET.", 405);
+      }
+      const ip = clientIp(req);
+      const limited = checkRateLimit("ig-info", ip, 12, 60_000);
+      if (limited) return limited;
+
+      let targetUrl = "";
+      if (req.method === "GET") {
+        targetUrl = url.searchParams.get("url") || "";
+      } else {
+        let body: { url?: string } = {};
+        try {
+          body = await req.json();
+        } catch {
+          return fail("BAD_JSON", "Invalid JSON payload.");
+        }
+        targetUrl = typeof body.url === "string" ? body.url : "";
+      }
+      return json(await fetchInstagramInfo(targetUrl));
+    }
+
+    if (path === "/api/instagram/download") {
+      if (req.method !== "GET") return fail("METHOD_NOT_ALLOWED", "Use GET.", 405);
+      const ip = clientIp(req);
+      const limited = checkRateLimit("ig-dl", ip, 20, 60_000);
+      if (limited) return limited;
+
+      const token = (url.searchParams.get("token") || "").trim();
+      const formatId = (url.searchParams.get("format") || "").trim();
+      if (!token || !formatId || token.length > 64 || formatId.length > 40) {
+        return fail("BAD_PARAMS", "Missing or invalid download parameters.");
+      }
+      return await downloadInstagramOption(token, formatId);
+    }
+
+    if (path === "/api/instagram/thumb") {
+      if (req.method !== "GET") return fail("METHOD_NOT_ALLOWED", "Use GET.", 405);
+      const token = (url.searchParams.get("token") || "").trim();
+      if (!token || token.length > 64) return new Response("Not found", { status: 404 });
+      return await proxyInstagramThumbnail(token);
     }
 
     if (path === "/api/lounge") {
@@ -1711,6 +1756,9 @@ export async function handleRequest(req: Request): Promise<Response> {
 
     return await fileResponse(join(PUBLIC_DIR, "index.html"));
   } catch (err) {
+    if (err instanceof InstagramError) {
+      return json({ error: err.code, message: err.message }, err.status);
+    }
     if (err instanceof ResolveError) {
       console.error("[api]", path, err.code, err.detail || err.message);
       return json(
