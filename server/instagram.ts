@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { accessSync, constants, createReadStream, existsSync, statSync } from "node:fs";
 import { unlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, totalmem } from "node:os";
 import { delimiter, join } from "node:path";
 import { Readable } from "node:stream";
 import { TtlCache } from "./cache.ts";
@@ -141,6 +141,12 @@ function findBinary(name: string, envOverride?: string): string | null {
 const YTDLP_BIN = () => findBinary("yt-dlp", process.env.YT_DLP_PATH) || "yt-dlp";
 const FFMPEG_BIN = () => findBinary("ffmpeg", process.env.FFMPEG_PATH);
 const FFPROBE_BIN = () => findBinary("ffprobe", process.env.FFPROBE_PATH);
+
+// Software libx264 1080p re-encoding uses 500-800 MB RAM and causes Android lmkd/OOM to restart
+// Termux & Tailscale on 2.7 GiB tablets. Auto-disable transcode on <=4 GiB hosts (override via IG_ALLOW_TRANSCODE=1).
+const ALLOW_VIDEO_TRANSCODE =
+  process.env.IG_ALLOW_TRANSCODE === "1" ||
+  (process.env.IG_ALLOW_TRANSCODE !== "0" && totalmem() > 4 * 1024 * 1024 * 1024);
 
 function isH264Codec(vcodec?: string): boolean {
   const low = String(vcodec || "").toLowerCase();
@@ -503,111 +509,104 @@ function buildOptions(
   const bestVideo = videoOnly[0] ?? null;
   const bestAudio = audioOnly[0] ?? null;
 
-  // 1) If DASH video-only beats the best muxed MP4 and ffmpeg is present, offer a merged HD MP4 first.
-  //    Non-H.264 streams (VP9/AV1) are transcoded to universal H.264 + AAC so QuickTime/iOS Photos play video properly.
-  if (ffmpegAvailable && bestVideo && bestAudio && scoreVideo(bestVideo) > bestMuxedScore) {
-    const w = Number(bestVideo.width || 0);
-    const h = Number(bestVideo.height || 0);
-    const id = "merged-best";
-    const totalEst = estimateFilesize(bestVideo, duration) + estimateFilesize(bestAudio, duration);
-    const bitrate = Math.round(Number(bestVideo.tbr || bestVideo.vbr || 0) + Number(bestAudio.abr || bestAudio.tbr || 0));
+  const canDeliverUniversal = (v?: YtDlpFormat | null) =>
+    Boolean(v && (isH264Codec(v.vcodec) || ALLOW_VIDEO_TRANSCODE));
+
+  // On low-RAM hosts (e.g. 2.7 GiB tablet), prefer the zero-CPU progressive H.264 MP4 as BEST so
+  // QuickTime/iPhone play it cleanly without spawning memory-heavy libx264.
+  const preferMuxedAsBest =
+    muxed.length > 0 && Boolean(bestVideo && !canDeliverUniversal(bestVideo));
+
+  const pushMergedOption = (v: YtDlpFormat, id: string, isPrimary: boolean) => {
+    if (!bestAudio) return;
+    const w = Number(v.width || 0);
+    const h = Number(v.height || 0);
+    const totalEst = estimateFilesize(v, duration) + estimateFilesize(bestAudio, duration);
+    const bitrate = Math.round(Number(v.tbr || v.vbr || 0) + Number(bestAudio.abr || bestAudio.tbr || 0));
+    const vIsH264 = isH264Codec(v.vcodec);
+    const vTag = shortVideoCodecLabel(v.vcodec) || "HD";
+    const sublabel = vIsH264
+      ? "MP4 · H.264 + AAC (Universal · Fast Remux)"
+      : ALLOW_VIDEO_TRANSCODE
+        ? "MP4 · H.264 + AAC (QuickTime & iPhone ready)"
+        : `MP4 · ${vTag} + AAC (Zero-lag · Android / Chrome / VLC)`;
     const opt: InternalOption = {
       id,
       label: resolutionLabel(w, h),
-      sublabel: isH264Codec(bestVideo.vcodec)
-        ? "MP4 · H.264 + AAC (Merged HD)"
-        : "MP4 · H.264 + AAC (QuickTime & iPhone ready)",
+      sublabel,
       kind: "merged",
       ext: "mp4",
       mime: "video/mp4",
       width: w,
       height: h,
-      fps: Number(bestVideo.fps || 0),
+      fps: Number(v.fps || 0),
       bitrateKbps: bitrate,
       filesize: totalEst,
-      best: true,
+      best: isPrimary && !preferMuxedAsBest ? true : undefined,
       mode: "merge",
-      videoCodec: bestVideo.vcodec,
+      videoCodec: v.vcodec,
       audioCodec: bestAudio.acodec,
       filename: `${baseName}_${h || "hd"}p.mp4`,
-      videoUrl: bestVideo.url,
+      videoUrl: v.url,
       audioUrl: bestAudio.url,
-      videoHeaders: sanitizeHeaders(bestVideo.http_headers || entry.http_headers),
+      videoHeaders: sanitizeHeaders(v.http_headers || entry.http_headers),
       audioHeaders: sanitizeHeaders(bestAudio.http_headers || entry.http_headers),
     };
     optionMap.set(id, opt);
     out.push(toPublicOption(opt));
+  };
+
+  // 1) Progressive H.264 muxed MP4 comes first when low-RAM tablet skips libx264 transcode.
+  const pushMuxedOptions = (markFirstBest: boolean) => {
+    muxed.forEach((f, idx) => {
+      const w = Number(f.width || 0);
+      const h = Number(f.height || 0);
+      const ext = (f.ext || "mp4").toLowerCase();
+      const id = `muxed-${idx}`;
+      const isTop = markFirstBest && idx === 0;
+      const vTag = shortVideoCodecLabel(f.vcodec);
+      const opt: InternalOption = {
+        id,
+        label: w > 0 || h > 0 ? resolutionLabel(w, h) : "Standard HD MP4",
+        sublabel: `${ext.toUpperCase()}${vTag ? ` · ${vTag} + AAC` : " · Video + Audio"} (Universal · Instant)`,
+        kind: "muxed",
+        ext,
+        mime: mimeForExt(ext, "muxed"),
+        width: w,
+        height: h,
+        fps: Number(f.fps || 0),
+        bitrateKbps: Math.round(Number(f.tbr || 0)),
+        filesize: estimateFilesize(f, duration),
+        best: isTop || undefined,
+        mode: "direct",
+        filename: `${baseName}_${h || "direct"}p.${ext}`,
+        url: f.url,
+        headers: sanitizeHeaders(f.http_headers || entry.http_headers),
+      };
+      optionMap.set(id, opt);
+      out.push(toPublicOption(opt));
+    });
+  };
+
+  if (preferMuxedAsBest) {
+    pushMuxedOptions(true);
   }
 
-  // Also offer a merged option for a second distinct DASH HD tier if available and bigger than muxed
-  if (ffmpegAvailable && bestAudio) {
+  // Merged DASH HD options (always -c copy remux on low-RAM tablets; H.264 transcode only on >4 GiB RAM hosts)
+  if (ffmpegAvailable && bestVideo && bestAudio && scoreVideo(bestVideo) > bestMuxedScore) {
+    pushMergedOption(bestVideo, "merged-best", true);
     let addedExtraMerge = 0;
     for (let i = 1; i < videoOnly.length && addedExtraMerge < 2; i += 1) {
       const v = videoOnly[i];
       if (scoreVideo(v) <= bestMuxedScore) break;
-      const w = Number(v.width || 0);
-      const h = Number(v.height || 0);
-      const id = `merged-${i}`;
-      const totalEst = estimateFilesize(v, duration) + estimateFilesize(bestAudio, duration);
-      const bitrate = Math.round(Number(v.tbr || v.vbr || 0) + Number(bestAudio.abr || bestAudio.tbr || 0));
-      const opt: InternalOption = {
-        id,
-        label: resolutionLabel(w, h),
-        sublabel: isH264Codec(v.vcodec)
-          ? "MP4 · H.264 + AAC (Merged)"
-          : "MP4 · H.264 + AAC (QuickTime & iPhone ready)",
-        kind: "merged",
-        ext: "mp4",
-        mime: "video/mp4",
-        width: w,
-        height: h,
-        fps: Number(v.fps || 0),
-        bitrateKbps: bitrate,
-        filesize: totalEst,
-        mode: "merge",
-        videoCodec: v.vcodec,
-        audioCodec: bestAudio.acodec,
-        filename: `${baseName}_${h || "hd"}p.mp4`,
-        videoUrl: v.url,
-        audioUrl: bestAudio.url,
-        videoHeaders: sanitizeHeaders(v.http_headers || entry.http_headers),
-        audioHeaders: sanitizeHeaders(bestAudio.http_headers || entry.http_headers),
-      };
-      optionMap.set(id, opt);
-      out.push(toPublicOption(opt));
+      pushMergedOption(v, `merged-${i}`, false);
       addedExtraMerge += 1;
     }
   }
 
-  // 2) All progressive muxed MP4 options (video + audio together, fast direct stream)
-  muxed.forEach((f, idx) => {
-    const w = Number(f.width || 0);
-    const h = Number(f.height || 0);
-    const ext = (f.ext || "mp4").toLowerCase();
-    const id = `muxed-${idx}`;
-    const isTop = out.length === 0 && idx === 0;
-    const vTag = shortVideoCodecLabel(f.vcodec);
-    const opt: InternalOption = {
-      id,
-      label: w > 0 || h > 0 ? resolutionLabel(w, h) : "Standard HD MP4",
-      sublabel: `${ext.toUpperCase()}${vTag ? ` · ${vTag} + AAC` : " · Video + Audio"}${idx === 0 && out.length > 0 ? " (Fast Direct)" : ""}`,
-      kind: "muxed",
-      ext,
-      mime: mimeForExt(ext, "muxed"),
-      width: w,
-      height: h,
-      fps: Number(f.fps || 0),
-      bitrateKbps: Math.round(Number(f.tbr || 0)),
-      filesize: estimateFilesize(f, duration),
-      best: isTop || undefined,
-      mode: "direct",
-      filename: `${baseName}_${h || "direct"}p.${ext}`,
-      url: f.url,
-      headers: sanitizeHeaders(f.http_headers || entry.http_headers),
-    };
-    optionMap.set(id, opt);
-    out.push(toPublicOption(opt));
-  });
+  if (!preferMuxedAsBest) {
+    pushMuxedOptions(out.length === 0);
+  }
 
   // 3) Audio-only options (native M4A/etc. + MP3 extract via ffmpeg)
   audioOnly.slice(0, 3).forEach((f, idx) => {
@@ -934,28 +933,78 @@ function streamTempFileResponse(filePath: string, mime: string, filename: string
 
 const JOB_TTL_MS = 3 * 60_000;
 const MAX_ACTIVE_FFMPEG_JOBS = 1;
+const MAX_QUEUED_JOBS = 20;
+
+type JobStatus = "queued" | "processing" | "ready" | "error" | "cancelled";
 
 type PrepareJob = {
   id: string;
   key: string;
-  status: "pending" | "ready" | "error";
+  status: JobStatus;
   createdAt: number;
+  startedAt?: number;
   expiresAt: number;
   filePath?: string;
+  outPath: string;
+  ffmpegBin: string;
+  args: string[];
   mime: string;
   filename: string;
+  label: string;
+  title: string;
   size?: number;
   error?: string;
 };
 
 const jobs = new Map<string, PrepareJob>();
 const jobKeyToId = new Map<string, string>();
+const jobQueue: string[] = [];
+const recentEncodeMs: number[] = [8_000, 10_000];
 let activeFfmpegJobs = 0;
+
+function averageEncodeSec(): number {
+  if (!recentEncodeMs.length) return 10;
+  const avg = recentEncodeMs.reduce((sum, v) => sum + v, 0) / recentEncodeMs.length;
+  return Math.max(4, Math.round(avg / 1000));
+}
+
+function recordEncodeDuration(ms: number): void {
+  if (!Number.isFinite(ms) || ms < 500 || ms > FFMPEG_TIMEOUT_MS + 10_000) return;
+  recentEncodeMs.push(ms);
+  while (recentEncodeMs.length > 6) recentEncodeMs.shift();
+}
+
+function queuePositionFor(jobId: string): number {
+  const idx = jobQueue.indexOf(jobId);
+  return idx >= 0 ? idx + 1 : 0;
+}
+
+function estimateEtaSec(job: PrepareJob): number {
+  const avgSec = averageEncodeSec();
+  if (job.status === "ready" || job.status === "error" || job.status === "cancelled") return 0;
+  if (job.status === "processing") {
+    const runningSec = Math.max(0, (Date.now() - (job.startedAt || job.createdAt)) / 1000);
+    return Math.max(2, Math.round(avgSec - runningSec));
+  }
+  const pos = queuePositionFor(job.id);
+  if (pos <= 0) return avgSec;
+  let activeRem = 0;
+  if (activeFfmpegJobs > 0) {
+    for (const j of jobs.values()) {
+      if (j.status === "processing") {
+        const runSec = Math.max(0, (Date.now() - (j.startedAt || j.createdAt)) / 1000);
+        activeRem = Math.max(2, avgSec - runSec);
+        break;
+      }
+    }
+  }
+  return Math.max(2, Math.round(activeRem + pos * avgSec));
+}
 
 function cleanupExpiredJobs(): void {
   const now = Date.now();
   for (const [id, job] of jobs) {
-    if (job.status === "pending") continue;
+    if (job.status === "queued" || job.status === "processing") continue;
     if (job.expiresAt <= now) {
       jobs.delete(id);
       if (jobKeyToId.get(job.key) === id) jobKeyToId.delete(job.key);
@@ -964,13 +1013,99 @@ function cleanupExpiredJobs(): void {
   }
 }
 
+function drainQueue(): void {
+  while (activeFfmpegJobs < MAX_ACTIVE_FFMPEG_JOBS && jobQueue.length > 0) {
+    const nextId = jobQueue.shift()!;
+    const job = jobs.get(nextId);
+    if (!job || job.status !== "queued") continue;
+
+    job.status = "processing";
+    job.startedAt = Date.now();
+    activeFfmpegJobs += 1;
+    const runStarted = job.startedAt;
+
+    void runCommand(job.ffmpegBin, job.args, FFMPEG_TIMEOUT_MS)
+      .then((res) => {
+        if (job.status === "cancelled") {
+          void unlink(job.outPath).catch(() => {});
+          return;
+        }
+        if (res.code !== 0 || !existsSync(job.outPath)) {
+          void unlink(job.outPath).catch(() => {});
+          job.status = "error";
+          job.error = res.stderr.includes("timed out")
+            ? "HD conversion timed out on server. Please use Fast Direct (720p H.264)."
+            : "Could not convert this HD download. Please use Fast Direct (720p H.264).";
+          job.expiresAt = Date.now() + 60_000;
+          return;
+        }
+        const size = statSync(job.outPath).size;
+        if (size <= 0 || size > MAX_DOWNLOAD_BYTES) {
+          void unlink(job.outPath).catch(() => {});
+          job.status = "error";
+          job.error = size > MAX_DOWNLOAD_BYTES ? "This file exceeds the 150 MB server limit." : "Converted file was empty.";
+          job.expiresAt = Date.now() + 60_000;
+          return;
+        }
+        recordEncodeDuration(Date.now() - runStarted);
+        job.filePath = job.outPath;
+        job.size = size;
+        job.status = "ready";
+        job.expiresAt = Date.now() + JOB_TTL_MS;
+      })
+      .catch(() => {
+        void unlink(job.outPath).catch(() => {});
+        if (job.status !== "cancelled") {
+          job.status = "error";
+          job.error = "Could not process this download. Please try Fast Direct.";
+          job.expiresAt = Date.now() + 60_000;
+        }
+      })
+      .finally(() => {
+        activeFfmpegJobs = Math.max(0, activeFfmpegJobs - 1);
+        drainQueue();
+      });
+  }
+}
+
+export function getInstagramQueueSnapshot(): {
+  active: number;
+  waiting: number;
+  maxActive: number;
+  maxWaiting: number;
+  avgSec: number;
+} {
+  cleanupExpiredJobs();
+  return {
+    active: activeFfmpegJobs,
+    waiting: jobQueue.length,
+    maxActive: MAX_ACTIVE_FFMPEG_JOBS,
+    maxWaiting: MAX_QUEUED_JOBS,
+    avgSec: averageEncodeSec(),
+  };
+}
+
+export function cancelInstagramJob(jobId: string): { ok: boolean; status: JobStatus } {
+  const job = jobs.get(jobId);
+  if (!job) return { ok: false, status: "cancelled" };
+  if (job.status === "queued") {
+    const idx = jobQueue.indexOf(jobId);
+    if (idx >= 0) jobQueue.splice(idx, 1);
+    job.status = "cancelled";
+    job.expiresAt = Date.now() + 30_000;
+    if (jobKeyToId.get(job.key) === jobId) jobKeyToId.delete(job.key);
+    return { ok: true, status: "cancelled" };
+  }
+  return { ok: false, status: job.status };
+}
+
 function buildFfmpegArgs(opt: InternalOption, outPath: string): string[] {
   if (opt.mode === "merge") {
     if (!opt.videoUrl || !opt.audioUrl || !isAllowedInstagramCdnUrl(opt.videoUrl) || !isAllowedInstagramCdnUrl(opt.audioUrl)) {
       throw new InstagramError("BAD_SOURCE", "Invalid upstream video/audio URL.", 400);
     }
-    const copyVideo = isH264Codec(opt.videoCodec);
-    const copyAudio = isAacLcCodec(opt.audioCodec);
+    const copyVideo = isH264Codec(opt.videoCodec) || !ALLOW_VIDEO_TRANSCODE;
+    const copyAudio = isAacLcCodec(opt.audioCodec) || !ALLOW_VIDEO_TRANSCODE;
     return [
       "-y",
       "-hide_banner",
@@ -986,7 +1121,8 @@ function buildFfmpegArgs(opt: InternalOption, outPath: string): string[] {
       "0:v:0",
       "-map",
       "1:a:0",
-      // Use superfast + crf 23 + 2 threads for compact MP4 size and fast ARM encodes inside the async job flow.
+      // On <=4 GiB tablets, stream-copy (-c copy) uses ~15 MB RAM instead of 500-800 MB libx264 (zero OOM/restart).
+      // On >4 GiB hosts (Mac/server), transcode VP9/AV1 to universal H.264 + AAC.
       ...(copyVideo
         ? ["-c:v", "copy"]
         : ["-c:v", "libx264", "-preset", "superfast", "-crf", "23", "-pix_fmt", "yuv420p", "-threads", "2"]),
@@ -1018,8 +1154,12 @@ function buildFfmpegArgs(opt: InternalOption, outPath: string): string[] {
 }
 
 export function prepareInstagramJob(token: string, optionId: string): {
-  status: "pending" | "ready";
+  status: JobStatus;
   jobId?: string;
+  position?: number;
+  queueLength?: number;
+  activeJobs?: number;
+  etaSec?: number;
   downloadUrl?: string;
   size?: number;
 } {
@@ -1036,6 +1176,10 @@ export function prepareInstagramJob(token: string, optionId: string): {
   if (opt.mode === "direct") {
     return {
       status: "ready",
+      position: 0,
+      queueLength: jobQueue.length,
+      activeJobs: activeFfmpegJobs,
+      etaSec: 0,
       downloadUrl: `/api/instagram/download?token=${encodeURIComponent(token)}&format=${encodeURIComponent(optionId)}`,
     };
   }
@@ -1044,13 +1188,24 @@ export function prepareInstagramJob(token: string, optionId: string): {
   const existingId = jobKeyToId.get(key);
   if (existingId) {
     const existing = jobs.get(existingId);
-    if (existing && existing.status === "pending") {
-      return { status: "pending", jobId: existing.id };
+    if (existing && (existing.status === "queued" || existing.status === "processing")) {
+      return {
+        status: existing.status,
+        jobId: existing.id,
+        position: queuePositionFor(existing.id),
+        queueLength: jobQueue.length,
+        activeJobs: activeFfmpegJobs,
+        etaSec: estimateEtaSec(existing),
+      };
     }
     if (existing && existing.status === "ready" && existing.filePath && existsSync(existing.filePath)) {
       return {
         status: "ready",
         jobId: existing.id,
+        position: 0,
+        queueLength: jobQueue.length,
+        activeJobs: activeFfmpegJobs,
+        etaSec: 0,
         downloadUrl: `/api/instagram/file?job=${encodeURIComponent(existing.id)}`,
         size: existing.size,
       };
@@ -1061,10 +1216,10 @@ export function prepareInstagramJob(token: string, optionId: string): {
   if (!ffmpeg) {
     throw new InstagramError("FFMPEG_MISSING", "ffmpeg is required for merged HD / MP3 downloads on this server.", 503);
   }
-  if (activeFfmpegJobs >= MAX_ACTIVE_FFMPEG_JOBS) {
+  if (jobQueue.length >= MAX_QUEUED_JOBS) {
     throw new InstagramError(
-      "SERVER_BUSY",
-      "Server is converting another HD reel right now. Try Fast Direct (720p H.264) or retry in a few seconds.",
+      "QUEUE_FULL",
+      `Conversion queue is full (${MAX_QUEUED_JOBS} waiting). Try Fast Direct (720p H.264) or retry shortly.`,
       429,
     );
   }
@@ -1077,60 +1232,46 @@ export function prepareInstagramJob(token: string, optionId: string): {
   const job: PrepareJob = {
     id: jobId,
     key,
-    status: "pending",
+    status: "queued",
     createdAt: Date.now(),
     expiresAt: Date.now() + JOB_TTL_MS,
+    outPath,
+    ffmpegBin: ffmpeg,
+    args,
     mime: opt.mime,
     filename: opt.filename,
+    label: opt.label,
+    title: sess.info.title.slice(0, 48),
   };
   jobs.set(jobId, job);
   jobKeyToId.set(key, jobId);
-  activeFfmpegJobs += 1;
+  jobQueue.push(jobId);
 
-  void runCommand(ffmpeg, args, FFMPEG_TIMEOUT_MS)
-    .then((res) => {
-      if (res.code !== 0 || !existsSync(outPath)) {
-        void unlink(outPath).catch(() => {});
-        job.status = "error";
-        job.error = res.stderr.includes("timed out")
-          ? "HD conversion timed out on server. Please use Fast Direct (720p H.264)."
-          : "Could not convert this HD download. Please use Fast Direct (720p H.264).";
-        job.expiresAt = Date.now() + 60_000;
-        return;
-      }
-      const size = statSync(outPath).size;
-      if (size <= 0 || size > MAX_DOWNLOAD_BYTES) {
-        void unlink(outPath).catch(() => {});
-        job.status = "error";
-        job.error = size > MAX_DOWNLOAD_BYTES ? "This file exceeds the 150 MB server limit." : "Converted file was empty.";
-        job.expiresAt = Date.now() + 60_000;
-        return;
-      }
-      job.filePath = outPath;
-      job.size = size;
-      job.status = "ready";
-      job.expiresAt = Date.now() + JOB_TTL_MS;
-    })
-    .catch(() => {
-      void unlink(outPath).catch(() => {});
-      job.status = "error";
-      job.error = "Could not process this download. Please try Fast Direct.";
-      job.expiresAt = Date.now() + 60_000;
-    })
-    .finally(() => {
-      activeFfmpegJobs = Math.max(0, activeFfmpegJobs - 1);
-    });
+  drainQueue();
 
-  return { status: "pending", jobId };
+  return {
+    status: job.status,
+    jobId: job.id,
+    position: queuePositionFor(job.id),
+    queueLength: jobQueue.length,
+    activeJobs: activeFfmpegJobs,
+    etaSec: estimateEtaSec(job),
+  };
 }
 
 export function getInstagramJobStatus(jobId: string): {
   jobId: string;
-  status: "pending" | "ready" | "error";
+  status: JobStatus;
+  position: number;
+  queueLength: number;
+  activeJobs: number;
+  etaSec: number;
+  elapsedSec: number;
+  label: string;
+  title: string;
   downloadUrl?: string;
   size?: number;
   error?: string;
-  elapsedSec: number;
 } {
   cleanupExpiredJobs();
   const job = jobs.get(jobId);
@@ -1138,19 +1279,29 @@ export function getInstagramJobStatus(jobId: string): {
     throw new InstagramError("EXPIRED", "Conversion job expired. Please try again.", 404);
   }
   const elapsedSec = Math.max(0, Math.round((Date.now() - job.createdAt) / 1000));
+  const position = queuePositionFor(job.id);
+  const base = {
+    jobId: job.id,
+    status: job.status,
+    position,
+    queueLength: jobQueue.length,
+    activeJobs: activeFfmpegJobs,
+    etaSec: estimateEtaSec(job),
+    elapsedSec,
+    label: job.label,
+    title: job.title,
+  };
   if (job.status === "ready") {
     return {
-      jobId: job.id,
-      status: "ready",
+      ...base,
       downloadUrl: `/api/instagram/file?job=${encodeURIComponent(job.id)}`,
       size: job.size,
-      elapsedSec,
     };
   }
   if (job.status === "error") {
-    return { jobId: job.id, status: "error", error: job.error || "Conversion failed.", elapsedSec };
+    return { ...base, error: job.error || "Conversion failed." };
   }
-  return { jobId: job.id, status: "pending", elapsedSec };
+  return base;
 }
 
 export function downloadInstagramJobFile(jobId: string): Response {

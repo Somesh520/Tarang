@@ -2326,3 +2326,95 @@ body.stage-open{overflow:hidden}
 @media(max-width:680px){
   .ig-toasts{left:50%;right:auto;bottom:16px;transform:translateX(-50%);width:calc(100vw - 24px)}
 }
+
+/* ================= instagram live queue pill & tracker card ================= */
+.ig-live-pill{
+  margin-top:4px;display:inline-flex;align-items:center;gap:8px;
+  padding:6px 13px;border-radius:999px;font-size:12px;font-weight:600;
+  border:1px solid var(--line-2);background:rgba(255,255,255,.04);color:var(--muted);
+}
+.ig-live-pill.idle{color:#eaffb0;border-color:rgba(217,255,75,.3);background:rgba(217,255,75,.08)}
+.ig-live-pill.busy{color:#d0f7ff;border-color:rgba(125,211,252,.36);background:rgba(125,211,252,.09)}
+.ig-live-dot{
+  width:7px;height:7px;border-radius:50%;background:currentColor;
+  box-shadow:0 0 10px currentColor;animation:igPulse 1.6s ease-in-out infinite;
+}
+@keyframes igPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
+
+.ig-queue-card{
+  margin-top:22px;padding:18px 20px;border-radius:18px;
+  display:grid;gap:14px;
+  background:linear-gradient(145deg,rgba(22,26,34,.92),rgba(12,14,18,.94));
+  border:1px solid rgba(125,211,252,.35);
+  box-shadow:0 22px 48px -22px rgba(0,0,0,.9),0 0 32px -18px rgba(125,211,252,.45);
+  animation:igToastIn .28s cubic-bezier(.16,1,.3,1) both;
+}
+.ig-queue-card.state-queued{
+  border-color:rgba(167,139,250,.4);
+  box-shadow:0 22px 48px -22px rgba(0,0,0,.9),0 0 32px -18px rgba(167,139,250,.45);
+}
+.ig-queue-card.state-ready{
+  border-color:rgba(217,255,75,.5);
+  box-shadow:0 22px 48px -22px rgba(0,0,0,.9),0 0 36px -18px rgba(217,255,75,.55);
+}
+.ig-queue-top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.ig-queue-badge{
+  padding:4px 10px;border-radius:999px;font-size:10.5px;font-weight:750;letter-spacing:.08em;
+  background:rgba(125,211,252,.14);color:#7dd3fc;border:1px solid rgba(125,211,252,.32);
+}
+.ig-queue-card.state-queued .ig-queue-badge{
+  background:rgba(167,139,250,.16);color:#c4b5fd;border-color:rgba(167,139,250,.35);
+}
+.ig-queue-card.state-ready .ig-queue-badge{
+  background:rgba(217,255,75,.16);color:var(--accent);border-color:rgba(217,255,75,.4);
+}
+.ig-queue-metrics{display:flex;align-items:center;gap:12px;font-size:12px;font-weight:600;color:var(--muted)}
+.ig-queue-headline{display:grid;gap:3px}
+.ig-queue-headline strong{font-size:16px;font-weight:700;letter-spacing:-.02em;color:var(--text)}
+.ig-queue-headline span{font-size:12.8px;color:var(--muted)}
+
+.ig-slot-track{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:4px 0}
+.ig-slot{
+  min-width:34px;height:26px;padding:0 9px;border-radius:999px;
+  display:inline-flex;align-items:center;justify-content:center;
+  font-size:10.5px;font-weight:750;letter-spacing:.04em;
+  color:var(--muted);background:rgba(255,255,255,.06);border:1px solid var(--line-2);
+}
+.ig-slot.active{
+  color:#7dd3fc;border-color:rgba(125,211,252,.45);background:rgba(125,211,252,.14);
+  box-shadow:0 0 14px -4px rgba(125,211,252,.65);
+}
+.ig-slot.you{
+  color:#0a0b06;background:var(--accent);border-color:var(--accent);
+  box-shadow:0 0 18px -4px rgba(217,255,75,.8);
+  animation:igPulse 1.5s ease-in-out infinite;
+}
+.ig-slot-line{width:16px;height:2px;border-radius:99px;background:rgba(255,255,255,.16)}
+
+.ig-queue-bar{
+  height:5px;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden;position:relative;
+}
+.ig-queue-bar-fill{
+  height:100%;border-radius:99px;
+  background:linear-gradient(90deg,#a78bfa,var(--accent));
+  transition:width .45s cubic-bezier(.16,1,.3,1);
+}
+.ig-queue-card.state-processing .ig-queue-bar-fill{
+  width:100%;
+  background:linear-gradient(90deg,transparent,#7dd3fc,var(--accent),transparent);
+  background-size:200% 100%;animation:igToastSweep 1.2s ease-in-out infinite;
+}
+.ig-queue-card.state-ready .ig-queue-bar-fill{background:var(--accent)}
+
+.ig-queue-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.ig-q-fast-btn{
+  padding:8px 14px;border-radius:10px;font-size:12.5px;font-weight:700;
+  background:var(--accent);color:#0a0b06;transition:transform .15s,opacity .15s;
+}
+.ig-q-fast-btn:hover{transform:translateY(-1px);opacity:.93}
+.ig-q-cancel-btn{
+  padding:8px 14px;border-radius:10px;font-size:12.5px;font-weight:600;
+  color:#ffc9c9;background:rgba(255,107,107,.1);border:1px solid rgba(255,107,107,.32);
+  transition:background .15s,border-color .15s;
+}
+.ig-q-cancel-btn:hover{background:rgba(255,107,107,.18);border-color:rgba(255,107,107,.5)}

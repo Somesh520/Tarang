@@ -32,10 +32,12 @@ import { fetchLyrics, findSongsByLyric } from "./lyrics.ts";
 import { audioHeadCacheStats, headAudio, parseQuality, prewarmTrackHead, streamAudio } from "./stream.ts";
 import { getAnalyticsSummary, recordAnalyticsPlay, renderSomeDashboardHtml } from "./analytics.ts";
 import {
+  cancelInstagramJob,
   downloadInstagramJobFile,
   downloadInstagramOption,
   fetchInstagramInfo,
   getInstagramJobStatus,
+  getInstagramQueueSnapshot,
   InstagramError,
   prepareInstagramJob,
   proxyInstagramThumbnail,
@@ -461,6 +463,24 @@ export async function handleRequest(req: Request): Promise<Response> {
       const jobId = (url.searchParams.get("job") || "").trim();
       if (!jobId || jobId.length > 48) return fail("BAD_PARAMS", "Invalid job id.");
       return downloadInstagramJobFile(jobId);
+    }
+
+    if (path === "/api/instagram/queue") {
+      if (req.method !== "GET") return fail("METHOD_NOT_ALLOWED", "Use GET.", 405);
+      return json(getInstagramQueueSnapshot());
+    }
+
+    if (path === "/api/instagram/cancel") {
+      if (req.method !== "POST") return fail("METHOD_NOT_ALLOWED", "Use POST.", 405);
+      let body: { jobId?: string } = {};
+      try {
+        body = await req.json();
+      } catch {
+        return fail("BAD_JSON", "Invalid JSON payload.");
+      }
+      const jobId = typeof body.jobId === "string" ? body.jobId.trim() : "";
+      if (!jobId || jobId.length > 48) return fail("BAD_PARAMS", "Invalid job id.");
+      return json(cancelInstagramJob(jobId));
     }
 
     if (path === "/api/instagram/thumb") {

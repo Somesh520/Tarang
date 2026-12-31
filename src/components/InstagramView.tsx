@@ -14,6 +14,26 @@ type IgToast = {
   sticky?: boolean;
 };
 
+type QueueSnapshot = {
+  active: number;
+  waiting: number;
+  maxActive: number;
+  maxWaiting: number;
+  avgSec: number;
+};
+
+type ActiveJobState = {
+  jobId: string;
+  optionId: string;
+  label: string;
+  status: "queued" | "processing" | "ready" | "error" | "cancelled";
+  position: number;
+  queueLength: number;
+  activeJobs: number;
+  etaSec: number;
+  elapsedSec: number;
+};
+
 type MediaKind = "merged" | "muxed" | "video" | "audio";
 
 type DownloadOption = {
@@ -78,7 +98,11 @@ export function InstagramView() {
   const [busyText, setBusyText] = useState("");
   const [thumbBroken, setThumbBroken] = useState(false);
   const [toasts, setToasts] = useState<IgToast[]>([]);
+  const [queueSnap, setQueueSnap] = useState<QueueSnapshot | null>(null);
+  const [activeJob, setActiveJob] = useState<ActiveJobState | null>(null);
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const pollRunRef = useRef(0);
+  const activeToastIdRef = useRef<string | null>(null);
 
   const dismissToast = useCallback((id: string) => {
     const timer = toastTimersRef.current.get(id);
@@ -129,8 +153,30 @@ export function InstagramView() {
   useEffect(() => {
     const timers = toastTimersRef.current;
     return () => {
+      pollRunRef.current += 1;
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    const fetchSnap = async () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      try {
+        const res = await fetch("/api/instagram/queue");
+        if (!res.ok) return;
+        const data = (await res.json()) as QueueSnapshot;
+        if (alive && data) setQueueSnap(data);
+      } catch {
+        /* non-blocking */
+      }
+    };
+    void fetchSnap();
+    const timer = setInterval(() => void fetchSnap(), 5000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
     };
   }, []);
 
@@ -236,12 +282,45 @@ export function InstagramView() {
     link.remove();
   };
 
+  const cancelActiveJob = useCallback(
+    async (silent = false) => {
+      const currentJob = activeJob;
+      pollRunRef.current += 1;
+      setActiveJob(null);
+      setDownloadingId(null);
+      setBusyText("");
+      const tid = activeToastIdRef.current;
+      activeToastIdRef.current = null;
+      if (currentJob?.jobId && currentJob.status === "queued") {
+        await fetch("/api/instagram/cancel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jobId: currentJob.jobId }),
+        }).catch(() => {});
+      }
+      if (!silent) {
+        if (tid) {
+          pushToast({ id: tid, tone: "info", title: "Left queue", subtitle: "Queue spot released cleanly" });
+        } else {
+          pushToast({ tone: "info", title: "Left queue", subtitle: "Queue spot released cleanly" });
+        }
+      } else if (tid) {
+        dismissToast(tid);
+      }
+    },
+    [activeJob, dismissToast, pushToast],
+  );
+
   const handleDownload = async (opt: DownloadOption) => {
-    if (!info || downloadingId) return;
+    if (!info) return;
+    if (downloadingId && activeJob?.status !== "queued") return;
     setErrorMsg("");
 
     // Direct streams (progressive H.264 MP4, M4A, raw VP9) bypass ffmpeg and download in ~1-2s.
     if (opt.kind !== "merged" && opt.ext !== "mp3") {
+      if (activeJob?.status === "queued") {
+        await cancelActiveJob(true);
+      }
       setDownloadingId(opt.id);
       setBusyText("Starting...");
       pushToast({
@@ -259,15 +338,17 @@ export function InstagramView() {
       return;
     }
 
-    // Async background ffmpeg job for merged H.264 HD and MP3 so Cloudflare never times out with 502.
+    // Async FIFO queued ffmpeg job for merged H.264 HD and MP3 so many users wait fairly with zero 502 timeouts.
+    const runId = ++pollRunRef.current;
     setDownloadingId(opt.id);
-    setBusyText("Starting...");
+    setBusyText("Joining queue...");
     const tid = pushToast({
       tone: "working",
-      title: opt.ext === "mp3" ? "Converting MP3 audio…" : `Preparing ${opt.label}…`,
-      subtitle: opt.ext === "mp3" ? "192 kbps MP3 encode" : "Converting to universal H.264 + AAC",
+      title: opt.ext === "mp3" ? "Joining MP3 queue…" : `Joining queue for ${opt.label}…`,
+      subtitle: "Checking live server slot",
       sticky: true,
     });
+    activeToastIdRef.current = tid;
     try {
       const prepRes = await fetch("/api/instagram/prepare", {
         method: "POST",
@@ -275,10 +356,12 @@ export function InstagramView() {
         body: JSON.stringify({ token: info.token, format: opt.id }),
       });
       const prep = await prepRes.json().catch(() => ({}));
+      if (pollRunRef.current !== runId) return;
       if (!prepRes.ok) {
         const msg = prep?.message || "Could not start conversion. Try Fast Direct (720p H.264).";
         setErrorMsg(msg);
-        pushToast({ id: tid, tone: "error", title: "Could not start", subtitle: msg });
+        pushToast({ id: tid, tone: "error", title: "Could not queue", subtitle: msg });
+        setActiveJob(null);
         return;
       }
       if (prep.status === "ready" && prep.downloadUrl) {
@@ -288,6 +371,7 @@ export function InstagramView() {
           title: "Ready! Downloading…",
           subtitle: `${opt.label}${prep.size ? ` · ${formatBytes(prep.size)}` : ""}`,
         });
+        setActiveJob(null);
         triggerNativeDownload(prep.downloadUrl);
         return;
       }
@@ -295,60 +379,165 @@ export function InstagramView() {
       if (!jobId) {
         const msg = "Could not start conversion job. Try Fast Direct (720p H.264).";
         setErrorMsg(msg);
-        pushToast({ id: tid, tone: "error", title: "Conversion failed", subtitle: msg });
+        pushToast({ id: tid, tone: "error", title: "Queue failed", subtitle: msg });
+        setActiveJob(null);
         return;
       }
 
-      for (let i = 0; i < 90; i += 1) {
-        await new Promise((r) => setTimeout(r, 1500));
+      const initialPos = Number(prep.position || 0);
+      const initialStatus = prep.status === "processing" ? "processing" : "queued";
+      const initialEta = Number(prep.etaSec || 0);
+      setActiveJob({
+        jobId,
+        optionId: opt.id,
+        label: opt.label,
+        status: initialStatus,
+        position: initialPos,
+        queueLength: Number(prep.queueLength || initialPos),
+        activeJobs: Number(prep.activeJobs || 1),
+        etaSec: initialEta,
+        elapsedSec: 0,
+      });
+      setBusyText(initialStatus === "queued" ? `In queue #${initialPos || 1}` : "Converting...");
+      pushToast({
+        id: tid,
+        tone: initialStatus === "queued" ? "info" : "working",
+        title:
+          initialStatus === "queued"
+            ? initialPos <= 1
+              ? "Next up in queue (#1)!"
+              : `Joined queue at #${initialPos}`
+            : `Preparing ${opt.label}…`,
+        subtitle:
+          initialStatus === "queued"
+            ? `ETA ~${Math.max(2, initialEta)}s · You can leave anytime`
+            : "Universal H.264 + AAC · stays safe from timeouts",
+        sticky: true,
+      });
+
+      let lastPhase = `${initialStatus}:${initialPos}`;
+      for (let i = 0; i < 180; i += 1) {
+        await new Promise((r) => setTimeout(r, 1200));
+        if (pollRunRef.current !== runId) return;
         const stRes = await fetch(`/api/instagram/job?id=${encodeURIComponent(jobId)}`);
         const st = await stRes.json().catch(() => ({}));
+        if (pollRunRef.current !== runId) return;
         if (!stRes.ok) {
           const msg = st?.message || "Conversion expired. Please try again.";
           setErrorMsg(msg);
+          setActiveJob(null);
           pushToast({ id: tid, tone: "error", title: "Job expired", subtitle: msg });
           return;
         }
-        if (st.status === "ready" && st.downloadUrl) {
+        const stStatus = st.status as ActiveJobState["status"];
+        const pos = Number(st.position || 0);
+        const qLen = Number(st.queueLength || 0);
+        const eta = Number(st.etaSec || 0);
+        const secs = Number(st.elapsedSec || 0);
+
+        setQueueSnap((prev) => ({
+          active: Number(st.activeJobs ?? prev?.active ?? 0),
+          waiting: qLen,
+          maxActive: prev?.maxActive ?? 1,
+          maxWaiting: prev?.maxWaiting ?? 20,
+          avgSec: prev?.avgSec ?? 10,
+        }));
+
+        if (stStatus === "ready" && st.downloadUrl) {
+          setActiveJob({
+            jobId,
+            optionId: opt.id,
+            label: opt.label,
+            status: "ready",
+            position: 0,
+            queueLength: qLen,
+            activeJobs: Number(st.activeJobs || 0),
+            etaSec: 0,
+            elapsedSec: secs,
+          });
           setBusyText("Downloading...");
           pushToast({
             id: tid,
             tone: "success",
             title: "HD ready! Saving file…",
             subtitle: `${opt.label}${st.size ? ` · ${formatBytes(st.size)}` : ""}`,
-            durationMs: 4200,
+            durationMs: 4400,
           });
           triggerNativeDownload(st.downloadUrl);
+          setTimeout(() => {
+            if (pollRunRef.current === runId) setActiveJob(null);
+          }, 2800);
           return;
         }
-        if (st.status === "error") {
-          const msg = st.error || "Conversion failed. Try Fast Direct (720p H.264).";
-          setErrorMsg(msg);
-          pushToast({ id: tid, tone: "error", title: "Conversion failed", subtitle: msg });
+        if (stStatus === "error" || stStatus === "cancelled") {
+          setActiveJob(null);
+          if (stStatus === "error") {
+            const msg = st.error || "Conversion failed. Try Fast Direct (720p H.264).";
+            setErrorMsg(msg);
+            pushToast({ id: tid, tone: "error", title: "Conversion failed", subtitle: msg });
+          }
           return;
         }
-        const secs = Number(st.elapsedSec || 0);
-        setBusyText(secs > 0 ? `Converting ${secs}s...` : "Converting...");
-        pushToast({
-          id: tid,
-          tone: "working",
-          title: opt.ext === "mp3" ? `Converting MP3… ${secs}s` : `Preparing ${opt.label}… ${secs}s`,
-          subtitle: "Universal H.264 + AAC · stays safe from timeouts",
-          sticky: true,
+
+        setActiveJob({
+          jobId,
+          optionId: opt.id,
+          label: opt.label,
+          status: stStatus,
+          position: pos,
+          queueLength: qLen,
+          activeJobs: Number(st.activeJobs || 1),
+          etaSec: eta,
+          elapsedSec: secs,
         });
+
+        const phase = `${stStatus}:${pos}`;
+        if (stStatus === "queued") {
+          setBusyText(pos <= 1 ? "Next up (#1)" : `Queue #${pos}`);
+          pushToast({
+            id: tid,
+            tone: "info",
+            title: pos <= 1 ? "You're next up (#1)!" : `Queue position #${pos}`,
+            subtitle: `${qLen} waiting · ETA ~${Math.max(2, eta)}s`,
+            sticky: true,
+          });
+        } else {
+          setBusyText(secs > 0 ? `Converting ${secs}s...` : "Converting...");
+          const justPromoted = lastPhase.startsWith("queued:");
+          pushToast({
+            id: tid,
+            tone: "working",
+            title: justPromoted
+              ? `Your turn! Converting ${opt.label}…`
+              : opt.ext === "mp3"
+                ? `Converting MP3… ${secs}s`
+                : `Preparing ${opt.label}… ${secs}s`,
+            subtitle: `Universal H.264 + AAC · ETA ~${Math.max(2, eta)}s`,
+            sticky: true,
+          });
+        }
+        lastPhase = phase;
       }
+      setActiveJob(null);
       const timeoutMsg = "HD conversion took too long. Try Fast Direct (720p H.264) instead.";
       setErrorMsg(timeoutMsg);
       pushToast({ id: tid, tone: "error", title: "Timed out", subtitle: timeoutMsg });
     } catch {
+      if (pollRunRef.current !== runId) return;
+      setActiveJob(null);
       const netMsg = "Network error during conversion. Please try Fast Direct (720p H.264).";
       setErrorMsg(netMsg);
       pushToast({ id: tid, tone: "error", title: "Network error", subtitle: netMsg });
     } finally {
-      setDownloadingId(null);
-      setBusyText("");
+      if (pollRunRef.current === runId) {
+        activeToastIdRef.current = null;
+        setDownloadingId(null);
+        setBusyText("");
+      }
     }
   };
+
+  const fastDirectOption = info?.options.find((o) => o.kind === "muxed") || null;
 
   const bestOption = info?.options.find((o) => o.best) || info?.options[0] || null;
   const durText = info ? formatDuration(info.duration) : "";
@@ -418,7 +607,120 @@ export function InstagramView() {
         <p className="ig-hint">
           Only public Instagram reels &amp; posts work · Zero server storage · Direct high-speed download
         </p>
+
+        {queueSnap && (
+          <div className={`ig-live-pill${queueSnap.active > 0 || queueSnap.waiting > 0 ? " busy" : " idle"}`}>
+            <span className="ig-live-dot" aria-hidden="true" />
+            {queueSnap.active === 0 && queueSnap.waiting === 0 ? (
+              <span>Server Ready · Instant HD Slot Open</span>
+            ) : (
+              <span>
+                {queueSnap.active} converting
+                {queueSnap.waiting > 0 ? ` · ${queueSnap.waiting} in queue` : ""}
+                {` · ~${queueSnap.avgSec}s avg`}
+              </span>
+            )}
+          </div>
+        )}
       </section>
+
+      {activeJob && (
+        <section className={`ig-queue-card state-${activeJob.status}`} aria-live="polite">
+          <div className="ig-queue-top">
+            <div className="ig-queue-badge">
+              {activeJob.status === "queued" && `#${activeJob.position || 1} IN QUEUE`}
+              {activeJob.status === "processing" && "CONVERTING NOW"}
+              {activeJob.status === "ready" && "READY TO SAVE"}
+            </div>
+            <div className="ig-queue-metrics">
+              {activeJob.etaSec > 0 && <span>ETA ~{activeJob.etaSec}s</span>}
+              <span>{activeJob.elapsedSec}s elapsed</span>
+            </div>
+          </div>
+
+          <div className="ig-queue-headline">
+            {activeJob.status === "queued" && (
+              <>
+                <strong>
+                  {activeJob.position <= 1
+                    ? "You're next up! Hold tight…"
+                    : `${Math.max(1, activeJob.position - 1)} ahead of you in line`}
+                </strong>
+                <span>{activeJob.label} · Auto-starts when slot frees up</span>
+              </>
+            )}
+            {activeJob.status === "processing" && (
+              <>
+                <strong>Your turn! Preparing your HD download…</strong>
+                <span>{activeJob.label} · Download starts automatically</span>
+              </>
+            )}
+            {activeJob.status === "ready" && (
+              <>
+                <strong>All set! Saving your download…</strong>
+                <span>{activeJob.label} · Ready for QuickTime, iPhone &amp; Android</span>
+              </>
+            )}
+          </div>
+
+          {activeJob.status === "queued" && (
+            <div className="ig-slot-track" aria-label="Queue position visualizer">
+              <span className="ig-slot active" title="Currently converting">
+                ⚡
+              </span>
+              {Array.from({ length: Math.min(Math.max(activeJob.position, 1), 6) }).map((_, idx, arr) => {
+                const slotNum = idx + 1;
+                const isYou = slotNum === arr.length && activeJob.position <= 6;
+                const isOverflowYou = idx === arr.length - 1 && activeJob.position > 6;
+                return (
+                  <React.Fragment key={slotNum}>
+                    <span className="ig-slot-line" />
+                    <span className={`ig-slot${isYou || isOverflowYou ? " you" : ""}`}>
+                      {isOverflowYou ? `#${activeJob.position}` : isYou ? "YOU" : `#${slotNum}`}
+                    </span>
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="ig-queue-bar">
+            <div
+              className="ig-queue-bar-fill"
+              style={
+                activeJob.status === "queued"
+                  ? {
+                      width: `${Math.max(16, Math.min(82, Math.round(100 / Math.max(1.2, activeJob.position + 0.4))))}%`,
+                    }
+                  : activeJob.status === "ready"
+                    ? { width: "100%" }
+                    : undefined
+              }
+            />
+          </div>
+
+          {activeJob.status === "queued" && (
+            <div className="ig-queue-actions">
+              {fastDirectOption && (
+                <button
+                  type="button"
+                  className="ig-q-fast-btn"
+                  onClick={() => void handleDownload(fastDirectOption)}
+                >
+                  Skip Wait · Get {fastDirectOption.label} Fast
+                </button>
+              )}
+              <button
+                type="button"
+                className="ig-q-cancel-btn"
+                onClick={() => void cancelActiveJob(false)}
+              >
+                Leave Queue
+              </button>
+            </div>
+          )}
+        </section>
+      )}
 
       {errorMsg && (
         <div className="ig-error" role="alert">
@@ -543,7 +845,7 @@ export function InstagramView() {
                   <button
                     type="button"
                     className={`ig-dl-btn${opt.best ? " primary" : ""}`}
-                    disabled={Boolean(downloadingId) && downloadingId !== opt.id}
+                    disabled={Boolean(downloadingId) && downloadingId !== opt.id && activeJob?.status !== "queued"}
                     onClick={() => void handleDownload(opt)}
                   >
                     <DownloadIcon />
@@ -555,7 +857,7 @@ export function InstagramView() {
           </div>
           {info.options.some((o) => o.kind === "merged" || o.ext === "mp3") && (
             <p className="ig-note">
-              Merged HD options universal H.264 + AAC MP4 me convert hote hain (QuickTime, iPhone &amp; Android playable) — start hone me 4–12 seconds lag sakte hain.
+              For universal QuickTime &amp; iPhone playback pick <strong>H.264 + AAC</strong>. Merged 1080p VP9 remux is ultra-lightweight and plays great on Android, Chrome &amp; VLC.
             </p>
           )}
         </section>
