@@ -448,10 +448,10 @@ function buildOptions(
   for (const f of formats) {
     if (!f || !f.url || !isAllowedInstagramCdnUrl(f.url)) continue;
     const vUnknown = f.vcodec === undefined || f.vcodec === null || f.vcodec === "";
-    const aUnknown = f.acodec === undefined || f.acodec === null || f.acodec === "";
+    const aUnknown = f.acodec === undefined || f.acodec === null || f.acodec === "" || f.acodec === "none";
     const hasVideo = Boolean(f.vcodec && f.vcodec !== "none");
     const hasAudio = Boolean(f.acodec && f.acodec !== "none");
-    // Instagram progressive MP4s (format_id "1", "2", "3") often omit vcodec/acodec in yt-dlp JSON.
+    // Instagram progressive MP4s (format_id "0", "1", "2", "3") omit vcodec and sometimes emit acodec: "none" in yt-dlp >=2026.12.
     if ((hasVideo && hasAudio) || (vUnknown && aUnknown && (f.ext || "mp4").toLowerCase() === "mp4")) {
       muxedRaw.push(f);
     } else if (hasVideo) {
@@ -821,7 +821,8 @@ export async function fetchInstagramInfo(rawUrl: string): Promise<InstagramInfoR
       ),
     );
 
-    // Enrich progressive MP4 formats when yt-dlp omits width/height/codec (Instagram IDs "1", "2", "3").
+    // Enrich progressive MP4 formats when yt-dlp omits width/height/vcodec (Instagram IDs "0", "1", "2", "3").
+    // Newer yt-dlp (2026.12+) can also emit acodec: "none" on these progressive files even when they contain AAC audio.
     if (Array.isArray(entry.formats)) {
       const unknownProg = entry.formats.find(
         (f) =>
@@ -830,19 +831,20 @@ export async function fetchInstagramInfo(rawUrl: string): Promise<InstagramInfoR
           isAllowedInstagramCdnUrl(f.url) &&
           (f.ext || "mp4").toLowerCase() === "mp4" &&
           !f.vcodec &&
-          !f.acodec &&
+          (!f.acodec || f.acodec === "none") &&
           !f.width &&
           !f.height,
       );
       if (unknownProg?.url) {
         const probed = await probeProgressiveFormat(unknownProg.url, sanitizeHeaders(unknownProg.http_headers || entry.http_headers));
+        console.log("[ig-probed]", parsed.code, probed);
         if (probed) {
           let probedPath = "";
           try {
             probedPath = new URL(unknownProg.url).pathname;
           } catch {}
           for (const f of entry.formats) {
-            if (!f || !f.url || f.vcodec || f.acodec || f.width || f.height) continue;
+            if (!f || !f.url || f.vcodec || (f.acodec && f.acodec !== "none") || f.width || f.height) continue;
             if ((f.ext || "mp4").toLowerCase() !== "mp4") continue;
             let fPath = "";
             try {

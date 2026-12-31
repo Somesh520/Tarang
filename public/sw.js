@@ -105,6 +105,7 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (url.pathname.startsWith("/api/")) return;
+  if (url.pathname === "/instagram" || url.pathname.startsWith("/instagram/")) return;
 
   if (request.mode === "navigate") {
     event.respondWith((async () => {
