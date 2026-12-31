@@ -505,7 +505,6 @@ function buildOptions(
   }
 
   const out: InstagramOption[] = [];
-  const bestMuxedScore = muxed[0] ? scoreVideo(muxed[0]) : 0;
   const bestVideo = videoOnly[0] ?? null;
   const bestAudio = audioOnly[0] ?? null;
 
@@ -517,7 +516,7 @@ function buildOptions(
   const preferMuxedAsBest =
     muxed.length > 0 && Boolean(bestVideo && !canDeliverUniversal(bestVideo));
 
-  const pushMergedOption = (v: YtDlpFormat, id: string, isPrimary: boolean) => {
+  const pushMergedOption = (v: YtDlpFormat, id: string, isPrimary: boolean, tierSuffix = "") => {
     if (!bestAudio) return;
     const w = Number(v.width || 0);
     const h = Number(v.height || 0);
@@ -526,10 +525,10 @@ function buildOptions(
     const vIsH264 = isH264Codec(v.vcodec);
     const vTag = shortVideoCodecLabel(v.vcodec) || "HD";
     const sublabel = vIsH264
-      ? "MP4 · H.264 + AAC (Universal · Fast Remux)"
+      ? `MP4 · H.264 + AAC${tierSuffix} (Universal · Fast Remux)`
       : ALLOW_VIDEO_TRANSCODE
-        ? "MP4 · H.264 + AAC (QuickTime & iPhone ready)"
-        : `MP4 · ${vTag} + AAC (Zero-lag · Android / Chrome / VLC)`;
+        ? `MP4 · H.264 + AAC${tierSuffix} (With Audio · Universal)`
+        : `MP4 · ${vTag} + AAC${tierSuffix} (Zero-lag · Android / Chrome / VLC)`;
     const opt: InternalOption = {
       id,
       label: resolutionLabel(w, h),
@@ -592,16 +591,26 @@ function buildOptions(
     pushMuxedOptions(true);
   }
 
-  // Merged DASH HD options (always -c copy remux on low-RAM tablets; H.264 transcode only on >4 GiB RAM hosts)
-  if (ffmpegAvailable && bestVideo && bestAudio && scoreVideo(bestVideo) > bestMuxedScore) {
-    pushMergedOption(bestVideo, "merged-best", true);
-    let addedExtraMerge = 0;
-    for (let i = 1; i < videoOnly.length && addedExtraMerge < 2; i += 1) {
-      const v = videoOnly[i];
-      if (scoreVideo(v) <= bestMuxedScore) break;
-      pushMergedOption(v, `merged-${i}`, false);
-      addedExtraMerge += 1;
+  // Merged DASH HD options — merge EVERY distinct HD/SD video tier WITH audio (H.264 + AAC on Railway/high-RAM hosts).
+  if (ffmpegAvailable && bestAudio && videoOnly.length > 0) {
+    // Count tiers per resolution so duplicates get crisp labels (Ultra / High / Balanced / Saver).
+    const resCounts = new Map<string, number>();
+    for (const v of videoOnly) {
+      const k = `${v.width || 0}x${v.height || 0}`;
+      resCounts.set(k, (resCounts.get(k) || 0) + 1);
     }
+    const resSeen = new Map<string, number>();
+    const tierNames = ["Max Quality", "High", "Balanced", "Data Saver"];
+
+    videoOnly.forEach((v, idx) => {
+      const k = `${v.width || 0}x${v.height || 0}`;
+      const pos = resSeen.get(k) || 0;
+      resSeen.set(k, pos + 1);
+      const totalForRes = resCounts.get(k) || 1;
+      const tier = totalForRes > 1 ? ` · ${tierNames[pos] || `Tier ${pos + 1}`}` : "";
+      const id = idx === 0 ? "merged-best" : `merged-${idx}`;
+      pushMergedOption(v, id, idx === 0, tier);
+    });
   }
 
   if (!preferMuxedAsBest) {
@@ -659,33 +668,35 @@ function buildOptions(
     out.push(toPublicOption(opt));
   }
 
-  // 4) Video-only HD streams (in case user wants raw video track without audio)
-  videoOnly.slice(0, 4).forEach((f, idx) => {
-    const w = Number(f.width || 0);
-    const h = Number(f.height || 0);
-    const ext = (f.ext || "mp4").toLowerCase();
-    const id = `video-${idx}`;
-    const vTag = shortVideoCodecLabel(f.vcodec);
-    const opt: InternalOption = {
-      id,
-      label: resolutionLabel(w, h),
-      sublabel: `${ext.toUpperCase()}${vTag ? ` · ${vTag}` : ""} · Video Only (No Audio)`,
-      kind: "video",
-      ext,
-      mime: mimeForExt(ext, "video"),
-      width: w,
-      height: h,
-      fps: Number(f.fps || 0),
-      bitrateKbps: Math.round(Number(f.tbr || f.vbr || 0)),
-      filesize: estimateFilesize(f, duration),
-      mode: "direct",
-      filename: `${baseName}_${h || "hd"}p_noaudio.${ext}`,
-      url: f.url,
-      headers: sanitizeHeaders(f.http_headers || entry.http_headers),
-    };
-    optionMap.set(id, opt);
-    out.push(toPublicOption(opt));
-  });
+  // 4) Only expose video-only streams when audio merging is unavailable (no ffmpeg or silent reel).
+  if (!(ffmpegAvailable && bestAudio)) {
+    videoOnly.slice(0, 4).forEach((f, idx) => {
+      const w = Number(f.width || 0);
+      const h = Number(f.height || 0);
+      const ext = (f.ext || "mp4").toLowerCase();
+      const id = `video-${idx}`;
+      const vTag = shortVideoCodecLabel(f.vcodec);
+      const opt: InternalOption = {
+        id,
+        label: resolutionLabel(w, h),
+        sublabel: `${ext.toUpperCase()}${vTag ? ` · ${vTag}` : ""} · Video Only (No Audio)`,
+        kind: "video",
+        ext,
+        mime: mimeForExt(ext, "video"),
+        width: w,
+        height: h,
+        fps: Number(f.fps || 0),
+        bitrateKbps: Math.round(Number(f.tbr || f.vbr || 0)),
+        filesize: estimateFilesize(f, duration),
+        mode: "direct",
+        filename: `${baseName}_${h || "hd"}p_noaudio.${ext}`,
+        url: f.url,
+        headers: sanitizeHeaders(f.http_headers || entry.http_headers),
+      };
+      optionMap.set(id, opt);
+      out.push(toPublicOption(opt));
+    });
+  }
 
     // Mark fallback best if nothing else was flagged
   if (out.length > 0 && !out.some((o) => o.best)) {
