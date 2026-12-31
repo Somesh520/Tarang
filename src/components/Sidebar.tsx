@@ -1,10 +1,9 @@
 "use client";
 
 import React, { useMemo } from "react";
-import Link from "next/link";
 import { useTarang } from "@/context/TarangContext";
 import { buildJournalOnRepeat } from "@/lib/taste";
-import { AuthorIcon, BrandIcon, DownloadIcon, FeedbackIcon, HeartIcon, HomeIcon, InstagramIcon, JamIcon, LibraryIcon, PlusIcon, SearchIcon } from "./Icons";
+import { AuthorIcon, BrandIcon, DownloadIcon, FeedbackIcon, HeartIcon, HomeIcon, JamIcon, LibraryIcon, PlusIcon, SearchIcon } from "./Icons";
 
 export function Sidebar() {
   const { view, setView, store, sidebarOpen, setSidebarOpen, regionCode, regionName, openNewPlaylistModal, openJamModal } = useTarang();
@@ -57,10 +56,6 @@ export function Sidebar() {
           <DownloadIcon />
           <span>Downloaded</span>
         </button>
-        <Link className="nav-item" href="/instagram" onClick={() => setSidebarOpen(false)}>
-          <InstagramIcon />
-          <span>Reels Downloader</span>
-        </Link>
         <button
           className="nav-item"
           id="sideJamBtn"

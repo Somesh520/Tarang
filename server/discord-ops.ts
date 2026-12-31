@@ -392,20 +392,19 @@ let hadDisconnect = false;
 let lastChannelId = OPS_CHANNEL_ID;
 let downLocalStreak = 0;
 let downWifiStreak = 0;
+let lastWifiToggleAt = 0;
+const WIFI_TOGGLE_COOLDOWN_MS = 30 * 60_000;
 
 async function runAutoWatchdog(): Promise<void> {
-  const ips = getNetworkIps();
-  const netOk =
-    ips.length > 0 &&
-    (await dns
-      .lookup("discord.com")
-      .then(() => true)
-      .catch(() => false));
-
-  if (!netOk) {
+  const ips = getNetworkIps().filter((entry) => !entry.startsWith("tun"));
+  const hasRealIp = ips.length > 0;
+  // Never kill Wi-Fi just because system DNS (netd/Tailscale) fails while wlan0 still has an IP —
+  // toggling svc wifi drops Tailscale/SSH and creates a restart storm across every PM2 service.
+  if (!hasRealIp) {
     downWifiStreak++;
-    if (downWifiStreak >= 2) {
-      console.warn("[discord-ops] Watchdog: Wi-Fi/internet down for 2m, toggling via svc wifi…");
+    if (downWifiStreak >= 5 && Date.now() - lastWifiToggleAt >= WIFI_TOGGLE_COOLDOWN_MS) {
+      lastWifiToggleAt = Date.now();
+      console.warn("[discord-ops] Watchdog: wlan0 has no IPv4 for 5m, toggling via svc wifi…");
       await toggleTabletWifi();
       downWifiStreak = 0;
     }
