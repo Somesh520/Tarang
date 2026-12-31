@@ -103,6 +103,7 @@ jobs:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:ci
+          targets: 100.105.58.30
 
       - name: Configure SSH for tablet
         env:
