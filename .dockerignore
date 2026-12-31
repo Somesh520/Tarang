@@ -10,3 +10,7 @@ node_modules
 .git
 cookies.txt
 .secrets
+.env
+.env.*
+.next
+data
