@@ -769,6 +769,10 @@ export async function fetchInstagramInfo(rawUrl: string): Promise<InstagramInfoR
     if (cookiesFile && existsSync(cookiesFile)) {
       args.push("--cookies", cookiesFile);
     }
+    const proxyUrl = (process.env.IG_PROXY || "").trim();
+    if (proxyUrl) {
+      args.push("--proxy", proxyUrl);
+    }
     args.push(parsed.url);
 
     const res = await runCommand(YTDLP_BIN(), args, RESOLVE_TIMEOUT_MS);
@@ -797,29 +801,6 @@ export async function fetchInstagramInfo(rawUrl: string): Promise<InstagramInfoR
     const title = caption.split(/\r?\n/)[0]?.slice(0, 80) || `Instagram ${parsed.kind === "reel" ? "Reel" : "Video"}`;
     const baseName = sanitizeFilenameBase(`${uploader}_${parsed.code}`, `tarang_ig_${parsed.code}`);
     const ffmpegAvailable = Boolean(FFMPEG_BIN());
-    console.log(
-      "[ig-formats]",
-      parsed.code,
-      `ffmpeg=${ffmpegAvailable}`,
-      JSON.stringify(
-        (entry.formats || []).map((f) => {
-          let host = "";
-          try {
-            host = new URL(f?.url || "").hostname;
-          } catch {}
-          return {
-            id: f?.format_id,
-            ext: f?.ext,
-            w: f?.width,
-            h: f?.height,
-            vc: f?.vcodec,
-            ac: f?.acodec,
-            host,
-            ok: isAllowedInstagramCdnUrl(f?.url),
-          };
-        }),
-      ),
-    );
 
     // Enrich progressive MP4 formats when yt-dlp omits width/height/vcodec (Instagram IDs "0", "1", "2", "3").
     // Newer yt-dlp (2026.12+) can also emit acodec: "none" on these progressive files even when they contain AAC audio.
@@ -837,7 +818,6 @@ export async function fetchInstagramInfo(rawUrl: string): Promise<InstagramInfoR
       );
       if (unknownProg?.url) {
         const probed = await probeProgressiveFormat(unknownProg.url, sanitizeHeaders(unknownProg.http_headers || entry.http_headers));
-        console.log("[ig-probed]", parsed.code, probed);
         if (probed) {
           let probedPath = "";
           try {

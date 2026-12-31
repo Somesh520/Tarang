@@ -822,6 +822,14 @@ export function InstagramView() {
             </div>
           </div>
 
+          {counts.complete === 0 && counts.audio === 0 && counts.video > 0 && (
+            <div className="ig-error" role="status">
+              <span>
+                Instagram restricted or muted the audio for this reel in this server region — only video streams are available from Instagram right now.
+              </span>
+            </div>
+          )}
+
           <div className="ig-options-list">
             {visibleOptions.map((opt) => {
               const badge = badgeForKind(opt);
