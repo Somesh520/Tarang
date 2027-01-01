@@ -265,23 +265,15 @@ export async function streamAudio(req: Request, videoId: string, quality: Qualit
   const reqRange = parseRangeHeader(rawRange);
 
   // Fast path: serve from RAM head cache in <1ms!
-  let cached = getCachedHead(key);
+  const cached = getCachedHead(key);
   if (cached) {
     const hit = serveFromHeadCache(cached, reqRange, videoId, quality);
     if (hit) return hit;
   }
 
-  // Coalesce concurrent cold starts (e.g. 100 users clicking the same new song) into 1 upstream head fetch.
-  if (!cached && reqRange.start === 0) {
-    await prewarmTrackHead(videoId, quality);
-    cached = getCachedHead(key);
-    if (cached) {
-      const hit = serveFromHeadCache(cached, reqRange, videoId, quality);
-      if (hit) return hit;
-    }
-  }
-
-  // Standard upstream proxy path (also captures first 256KB on start === 0 into RAM cache)
+  // Standard upstream proxy path — stream byte 0 immediately instead of blocking
+  // on a 256 KB prewarm fetch (which stalled playback for 20s+ on slow CDNs),
+  // while teeing the first 256 KB into RAM cache on the fly.
   for (let attempt = 0; attempt < 2; attempt++) {
     const resolved = await resolve(videoId, quality);
 
@@ -298,10 +290,19 @@ export async function streamAudio(req: Request, videoId: string, quality: Qualit
     }
 
     const abort = new AbortController();
+    const onClientAbort = () => abort.abort();
+    if (req.signal.aborted) {
+      return new Response(null, { status: 499 });
+    }
+    req.signal.addEventListener("abort", onClientAbort, { once: true });
+    const connectTimer = setTimeout(() => abort.abort(new Error("Upstream connect timeout")), 10_000);
     let upstream: Response;
     try {
       upstream = await fetch(resolved.url, { headers, redirect: "follow", signal: abort.signal });
     } catch {
+      clearTimeout(connectTimer);
+      req.signal.removeEventListener("abort", onClientAbort);
+      if (req.signal.aborted) return new Response(null, { status: 499 });
       invalidate(videoId, quality, true);
       deleteCachedHead(key);
       if (attempt === 0) continue;
@@ -313,8 +314,10 @@ export async function streamAudio(req: Request, videoId: string, quality: Qualit
         { status: 502, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } },
       );
     }
+    clearTimeout(connectTimer);
 
     if (!upstream.ok && upstream.status !== 206) {
+      req.signal.removeEventListener("abort", onClientAbort);
       invalidate(videoId, quality, true);
       deleteCachedHead(key);
       if (attempt === 0) continue;
@@ -364,6 +367,7 @@ export async function streamAudio(req: Request, videoId: string, quality: Qualit
         try {
           const { done, value } = await reader.read();
           if (done) {
+            req.signal.removeEventListener("abort", onClientAbort);
             if (!saved && capturedBytes >= targetHeadSize) {
               saved = true;
               setCachedHead(key, {
@@ -400,11 +404,20 @@ export async function streamAudio(req: Request, videoId: string, quality: Qualit
             controller.enqueue(value);
           }
         } catch (err) {
-          controller.error(err);
+          capturedChunks.length = 0;
+          req.signal.removeEventListener("abort", onClientAbort);
+          abort.abort();
+          reader.cancel().catch(() => {});
+          try {
+            controller.error(err);
+          } catch {
+            /* stream already closed */
+          }
         }
       },
       cancel() {
         capturedChunks.length = 0;
+        req.signal.removeEventListener("abort", onClientAbort);
         abort.abort();
         reader.cancel().catch(() => {});
       },
@@ -442,7 +455,7 @@ export async function prewarmTrackHead(videoId: string, quality: Quality = "hifi
               Range: `bytes=0-${HEAD_BYTES - 1}`,
             },
             redirect: "follow",
-            signal: AbortSignal.timeout(12_000),
+            signal: AbortSignal.timeout(8_000),
           });
         } catch {
           invalidate(videoId, quality, true);

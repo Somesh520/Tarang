@@ -64,10 +64,20 @@ function writeResponse(res: ServerResponse, response: Response, method: string):
   }
 
   const body = response.body;
-  Readable.fromWeb(body as never).pipe(res);
-  res.on("close", () => {
-    if (!res.writableEnded) body.cancel().catch(() => {});
+  const readable = Readable.fromWeb(body as never);
+  readable.on("error", () => {
+    if (!res.writableEnded) res.destroy();
   });
+  res.on("error", () => {
+    readable.destroy();
+  });
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      readable.destroy();
+      body.cancel().catch(() => {});
+    }
+  });
+  readable.pipe(res);
 }
 
 function shouldHandleDirectly(urlPath: string): boolean {
