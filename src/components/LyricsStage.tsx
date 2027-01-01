@@ -38,7 +38,6 @@ export function LyricsStage() {
     lyricsLines,
     lyricsTimings,
     activeLyricIndex,
-    activeWordIndex,
     lyricOffset,
     shiftLyricOffset,
     toggleShuffle,

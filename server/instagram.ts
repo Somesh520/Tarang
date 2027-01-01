@@ -394,6 +394,22 @@ function friendlyYtDlpError(stderr: string): InstagramError {
   if (low.includes("timed out")) {
     return new InstagramError("TIMEOUT", "Instagram took too long to respond. Try again in a moment.", 504);
   }
+  // Check empty media response and rate limits before generic login/cookies hints,
+  // because yt-dlp appends "--cookies" advice to anonymous empty-response errors.
+  if (low.includes("empty media response")) {
+    return new InstagramError(
+      "EMPTY_RESPONSE",
+      "Instagram blocked or rate-limited anonymous access for this reel from this IP right now (it may still be public). Wait a bit, try a hotspot/fresh IP, or start the server with IG_COOKIES / IG_PROXY.",
+      429,
+    );
+  }
+  if (low.includes("rate-limit") || low.includes("rate limit") || low.includes("429") || low.includes("too many")) {
+    return new InstagramError(
+      "RATE_LIMITED",
+      "Instagram rate-limited this server temporarily. Please retry in a minute.",
+      429,
+    );
+  }
   if (low.includes("login required") || low.includes("log in") || low.includes("sign in") || low.includes("cookies")) {
     return new InstagramError(
       "LOGIN_REQUIRED",
@@ -408,14 +424,7 @@ function friendlyYtDlpError(stderr: string): InstagramError {
       404,
     );
   }
-  if (low.includes("rate-limit") || low.includes("rate limit") || low.includes("429") || low.includes("too many")) {
-    return new InstagramError(
-      "RATE_LIMITED",
-      "Instagram rate-limited this server temporarily. Please retry in a minute.",
-      429,
-    );
-  }
-  if (low.includes("empty media response") || low.includes("no video formats")) {
+  if (low.includes("no video formats")) {
     return new InstagramError(
       "NO_VIDEO",
       "No downloadable video was found at this link (it may be an image-only post or login-gated).",
